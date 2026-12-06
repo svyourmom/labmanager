@@ -68,7 +68,7 @@
         "Replayed or expired tokens return HTTP 403 Forbidden.",
         "POST /api/v1/tasks/complete transitions node to 'IDLE' (and commits revision metadata on capture) when success=true, or 'ERROR_HALT' when success=false."
       ],
-      "passes": false
+      "passes": true
     },
     {
       "id": "US-004",
