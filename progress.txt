@@ -61,3 +61,13 @@ verification output, and any environment deviations.
   comment/close (GraphQL addComment/closeIssue and REST equivalents).
   Issue #1 must be closed manually by the maintainer, or the token needs
   issues:write re-granted. Code work is unaffected.
+
+[infra] 2026-12-06 — token scopes restored; CI live
+- GH_TOKEN updated: workflow + issues scopes now work. Pushed
+  .github/workflows/ci.yml (per-story gates: gofmt, vet, test -race,
+  shellcheck, PRD.json validity); first run 47699555189 passed all steps.
+- Issue #1 (US-001) closed with implementation summary comment.
+- Delegation: V100 provider (v100/qwen3.6-35b-a3b) registered as a
+  subagent model; US-002 delegated to a worker in worktree
+  /data/opencode/worktree/64da70/us-002-ipxe. Orchestrator (this session)
+  reviews diffs, re-runs gates, and merges delegated work.
