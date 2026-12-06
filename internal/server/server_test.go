@@ -52,44 +52,46 @@ func (m *mockStore) LatestPendingLease(_ context.Context, mac string) (*store.Le
 	return l, nil
 }
 
-func (m *mockStore) VerifyLease(_ context.Context, token string, _ time.Time) (*store.Lease, error) {
+func (m *mockStore) VerifyLease(_ context.Context, token string, _ time.Time) (*store.Lease, *store.Node, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	l, ok := m.leases[token]
 	if !ok {
-		return nil, fmt.Errorf("%w: %s", store.ErrNotFound, token)
-	}
-	if l.State == store.LeaseConsumed || l.State == store.LeaseCompleted || l.State == store.LeaseFailed {
-		return nil, fmt.Errorf("%w: %s is %s", store.ErrNotFound, token, l.State)
+		return nil, nil, fmt.Errorf("%w: %s", store.ErrNotFound, token)
 	}
 	if l.State != store.LeasePending {
-		return nil, fmt.Errorf("%w: %s is %s", store.ErrNotFound, token, l.State)
+		return nil, nil, fmt.Errorf("%w: %s is %s", store.ErrNotFound, token, l.State)
 	}
 	if !l.ExpiresAt.After(time.Now()) {
-		return nil, fmt.Errorf("%w: %s expired", store.ErrNotFound, token)
+		return nil, nil, fmt.Errorf("%w: %s expired", store.ErrNotFound, token)
 	}
-	// Consume the lease so a replay is rejected.
+	n, ok := m.nodes[l.NodeMAC]
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: node %s", store.ErrNotFound, l.NodeMAC)
+	}
+	// Consume the lease and stream the node so a replay is rejected.
 	l.State = store.LeaseConsumed
 	l.ConsumedAt = sql.NullTime{Time: time.Now().UTC(), Valid: true}
-	return l, nil
+	n.State = store.StateStreaming
+	return l, n, nil
 }
 
-func (m *mockStore) CompleteTask(_ context.Context, token string, success bool, _ time.Time, _ string) error {
+func (m *mockStore) CompleteTask(_ context.Context, token string, success bool, _ time.Time, _ string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	l, ok := m.leases[token]
 	if !ok {
-		return fmt.Errorf("%w: %s", store.ErrNotFound, token)
+		return "", fmt.Errorf("%w: %s", store.ErrNotFound, token)
 	}
 	if l.State != store.LeaseConsumed {
-		return fmt.Errorf("%w: %s is %s", store.ErrNotFound, token, l.State)
+		return "", fmt.Errorf("%w: %s is %s", store.ErrNotFound, token, l.State)
 	}
 	if success {
 		l.State = store.LeaseCompleted
-	} else {
-		l.State = store.LeaseFailed
+		return store.StateIdle, nil
 	}
-	return nil
+	l.State = store.LeaseFailed
+	return store.StateErrorHalt, nil
 }
 
 // activeLease returns a PENDING lease that has not expired.
@@ -491,105 +493,202 @@ func testStore(t *testing.T) *store.Store {
 	return s
 }
 
-// --- VerifyHandler tests ---
+// --- VerifyHandler tests (real store) ---
 
-func TestVerifyHandler(t *testing.T) {
+func mustCreateLab(t *testing.T, s *store.Store, id string) {
+	t.Helper()
+	if _, err := s.CreateLab(context.Background(), id, "lab "+id, ""); err != nil {
+		t.Fatalf("CreateLab(%s): %v", id, err)
+	}
+}
+
+// mustRegisterNode registers a node and (optionally) arms it: state ""
+// leaves the node IDLE. TargetDevID is a realistic disk serial.
+func mustRegisterNode(t *testing.T, s *store.Store, labID, mac, state string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := s.RegisterNode(ctx, labID, mac, "host", "ata-SERIAL-123", ""); err != nil {
+		t.Fatalf("RegisterNode(%s): %v", mac, err)
+	}
+	if state != "" {
+		if err := s.UpdateNodeState(ctx, mac, state); err != nil {
+			t.Fatalf("UpdateNodeState(%s -> %s): %v", mac, state, err)
+		}
+	}
+}
+
+func mustCreateLease(t *testing.T, s *store.Store, mac, labID, mode, revisionID string, expiresAt time.Time) *store.Lease {
+	t.Helper()
+	l, err := s.CreateLease(context.Background(), mac, labID, mode, revisionID, expiresAt)
+	if err != nil {
+		t.Fatalf("CreateLease: %v", err)
+	}
+	return l
+}
+
+func postJSON(t *testing.T, srv *Server, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest("POST", path, strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestVerifyHandlerBadRequest(t *testing.T) {
+	srv := New(testStore(t), ":0", "")
+
+	tests := []struct{ name, body, wantBody string }{
+		{"malformed JSON", `{not json}`, "{\"error\":\"invalid JSON body\"}\n"},
+		{"missing token", `{"token":""}`, "{\"error\":\"missing token\"}\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := postJSON(t, srv, "/api/v1/tasks/verify", tt.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+			}
+			if rec.Body.String() != tt.wantBody {
+				t.Errorf("body = %q, want %q", rec.Body.String(), tt.wantBody)
+			}
+		})
+	}
+}
+
+func TestVerifyHandlerRejections(t *testing.T) {
 	const (
-		mac          = "aa:bb:cc:dd:ee:ff"
-		token        = "valid-token"
-		anotherToken = "other-token"
+		mac   = "aa:bb:cc:dd:ee:ff"
+		labID = "verify-lab"
 	)
+	const wantForbidden = "{\"error\":\"forbidden\"}\n"
 
 	tests := []struct {
-		name       string
-		body       string
-		leases     map[string]*store.Lease
-		nodes      map[string]*store.Node
-		wantStatus int
-		wantBody   string
+		name      string
+		nodeState string
+		mode      string
+		expired   bool
+		knownTok  bool
 	}{
-		{
-			name:       "missing token",
-			body:       `{"token":""}`,
-			leases:     nil,
-			nodes:      nil,
-			wantStatus: http.StatusBadRequest,
-			wantBody:   "missing token\n",
-		},
-		{
-			name:       "malformed JSON",
-			body:       `{not json}`,
-			leases:     nil,
-			nodes:      nil,
-			wantStatus: http.StatusBadRequest,
-			wantBody:   "invalid JSON body\n",
-		},
-		{
-			name:       "unknown token",
-			body:       `{"token":"no-such-token"}`,
-			leases:     nil,
-			nodes:      nil,
-			wantStatus: http.StatusForbidden,
-			wantBody:   "forbidden\n",
-		},
-		{
-			name:       "consumed token replay",
-			body:       `{"token":"replayed"}`,
-			leases:     map[string]*store.Lease{anotherToken: {Token: anotherToken, State: store.LeaseConsumed, NodeMAC: mac}},
-			nodes:      map[string]*store.Node{mac: armedNode(mac, store.StateStreaming)},
-			wantStatus: http.StatusForbidden,
-			wantBody:   "forbidden\n",
-		},
-		{
-			name:       "expired token",
-			body:       `{"token":"expired"}`,
-			leases:     map[string]*store.Lease{token: {Token: token, State: store.LeasePending, NodeMAC: mac, ExpiresAt: time.Now().Add(-time.Hour)}},
-			nodes:      map[string]*store.Node{mac: armedNode(mac, store.StateArmedCapture)},
-			wantStatus: http.StatusForbidden,
-			wantBody:   "forbidden\n",
-		},
-		{
-			name:       "successful capture verify",
-			body:       `{"token":"valid-token"}`,
-			leases:     map[string]*store.Lease{token: {Token: token, State: store.LeasePending, NodeMAC: mac, Mode: store.ModeCapture, ExpiresAt: time.Now().Add(time.Hour)}},
-			nodes:      map[string]*store.Node{mac: armedNode(mac, store.StateArmedCapture)},
-			wantStatus: http.StatusOK,
-			wantBody:   `{"mode":"CAPTURE","target_dev_id":"ata-WDC_WD10EZEX-08WN4A0_WD-WMC4N1234567","artifacts":{}}` + "\n",
-		},
-		{
-			name: "successful deploy verify",
-			body: `{"token":"deploy-token"}`,
-			leases: map[string]*store.Lease{
-				"deploy-token": {Token: "deploy-token", State: store.LeasePending, NodeMAC: mac, Mode: store.ModeDeploy, RevisionID: "rev-123", ExpiresAt: time.Now().Add(time.Hour)},
-			},
-			nodes:      map[string]*store.Node{mac: armedNode(mac, store.StateArmedDeploy)},
-			wantStatus: http.StatusOK,
-			wantBody:   `{"mode":"DEPLOY","target_dev_id":"ata-WDC_WD10EZEX-08WN4A0_WD-WMC4N1234567","artifacts":{"initrd":"worker.cpio.gz","kernel":"vmlinuz"}}` + "\n",
-		},
+		{"unknown token", store.StateArmedCapture, store.ModeCapture, false, false},
+		{"expired token", store.StateArmedCapture, store.ModeCapture, true, true},
+		{"node not armed", store.StateIdle, store.ModeCapture, false, true},
+		{"mode mismatch: capture lease on deploy-armed node", store.StateArmedDeploy, store.ModeCapture, false, true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ms := newMockStore()
-			for k, v := range tt.leases {
-				ms.leases[k] = v
-			}
-			for k, v := range tt.nodes {
-				ms.nodes[k] = v
+			s := testStore(t)
+			mustCreateLab(t, s, labID)
+			mustRegisterNode(t, s, labID, mac, tt.nodeState)
+
+			body := `{"token":"no-such-token"}`
+			var leaseToken string
+			if tt.knownTok {
+				expiresAt := time.Now().Add(time.Hour)
+				if tt.expired {
+					expiresAt = time.Now().Add(-time.Hour)
+				}
+				l := mustCreateLease(t, s, mac, labID, tt.mode, "", expiresAt)
+				leaseToken = l.Token
+				body = `{"token":"` + leaseToken + `"}`
 			}
 
-			req := httptest.NewRequest("POST", "/api/v1/tasks/verify", strings.NewReader(tt.body))
-			rec := httptest.NewRecorder()
-			New(ms, ":0", "").ServeHTTP(rec, req)
-
-			if rec.Code != tt.wantStatus {
-				t.Errorf("status = %d, want %d", rec.Code, tt.wantStatus)
+			rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/verify", body)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want %d (body %q)", rec.Code, http.StatusForbidden, rec.Body.String())
 			}
-			got := rec.Body.String()
-			if got != tt.wantBody {
-				t.Errorf("body = %q, want %q", got, tt.wantBody)
+			if rec.Body.String() != wantForbidden {
+				t.Errorf("body = %q, want %q", rec.Body.String(), wantForbidden)
+			}
+
+			// No mutation on any rejection path.
+			if tt.knownTok {
+				l, err := s.GetLease(context.Background(), leaseToken)
+				if err != nil {
+					t.Fatalf("GetLease: %v", err)
+				}
+				if l.State != store.LeasePending {
+					t.Errorf("lease state = %q, want PENDING after rejection", l.State)
+				}
+			}
+			n, err := s.GetNode(context.Background(), mac)
+			if err != nil {
+				t.Fatalf("GetNode: %v", err)
+			}
+			if n.State != tt.nodeState {
+				t.Errorf("node state = %q, want %q after rejection", n.State, tt.nodeState)
 			}
 		})
+	}
+}
+
+func TestVerifyHandlerSuccessCapture(t *testing.T) {
+	const (
+		mac   = "aa:bb:cc:dd:ee:ff"
+		labID = "verify-lab"
+	)
+	s := testStore(t)
+	mustCreateLab(t, s, labID)
+	mustRegisterNode(t, s, labID, mac, store.StateArmedCapture)
+	l := mustCreateLease(t, s, mac, labID, store.ModeCapture, "", time.Now().Add(time.Hour))
+
+	rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/verify", `{"token":"`+l.Token+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	want := `{"mode":"CAPTURE","target_dev_id":"ata-SERIAL-123","artifacts":{}}` + "\n"
+	if rec.Body.String() != want {
+		t.Errorf("body = %q, want %q", rec.Body.String(), want)
+	}
+
+	// Durable state: lease CONSUMED with consumed_at set, node STREAMING.
+	ctx := context.Background()
+	gl, err := s.GetLease(ctx, l.Token)
+	if err != nil || gl.State != store.LeaseConsumed || !gl.ConsumedAt.Valid {
+		t.Errorf("lease = %+v (err %v), want CONSUMED with consumed_at", gl, err)
+	}
+	gn, err := s.GetNode(ctx, mac)
+	if err != nil || gn.State != store.StateStreaming {
+		t.Errorf("node = %+v (err %v), want STREAMING", gn, err)
+	}
+}
+
+func TestVerifyHandlerSuccessDeploy(t *testing.T) {
+	const (
+		mac   = "aa:bb:cc:dd:ee:ff"
+		labID = "verify-lab"
+	)
+	s := testStore(t)
+	mustCreateLab(t, s, labID)
+	mustRegisterNode(t, s, labID, mac, store.StateArmedDeploy)
+
+	// DEPLOY leases reference a revision (FK-enforced), so create one.
+	rev, err := s.CreateRevision(context.Background(), labID, mac, "sha256:image")
+	if err != nil {
+		t.Fatalf("CreateRevision: %v", err)
+	}
+	l := mustCreateLease(t, s, mac, labID, store.ModeDeploy, rev.ID, time.Now().Add(time.Hour))
+
+	rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/verify", `{"token":"`+l.Token+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	var resp verifyResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v (body %q)", err, rec.Body.String())
+	}
+	if resp.Mode != store.ModeDeploy {
+		t.Errorf("mode = %q, want DEPLOY", resp.Mode)
+	}
+	if resp.TargetDevID != "ata-SERIAL-123" {
+		t.Errorf("target_dev_id = %q, want the node's disk serial", resp.TargetDevID)
+	}
+	if resp.RevisionID != rev.ID {
+		t.Errorf("revision_id = %q, want %q", resp.RevisionID, rev.ID)
+	}
+	wantManifest := "/api/v1/images/" + labID + "/" + mac + "/" + rev.ID + "/manifest.json"
+	if resp.Artifacts["manifest"] != wantManifest {
+		t.Errorf("artifacts[manifest] = %q, want %q", resp.Artifacts["manifest"], wantManifest)
 	}
 }
 
@@ -607,186 +706,250 @@ func TestVerifyHandlerInvalidMethod(t *testing.T) {
 	}
 }
 
-func TestVerifyHandlerNodeNotFound(t *testing.T) {
-	ms := newMockStore()
-	ms.leases["tok"] = activeLease("tok")
-	// Node not registered — VerifyLease succeeds but GetNode fails.
-	ms.nodes = map[string]*store.Node{} // empty
-
-	req := httptest.NewRequest("POST", "/api/v1/tasks/verify",
-		strings.NewReader(`{"token":"tok"}`))
-	rec := httptest.NewRecorder()
-	New(ms, ":0", "").ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("verify with missing node status = %d, want %d", rec.Code, http.StatusForbidden)
-	}
-}
-
 func TestVerifyHandlerConcurrent(t *testing.T) {
-	// Spawn 8 goroutines that all try to verify the same token.
-	// Exactly one should succeed; the rest get 403 (the mock consumes
-	// on first call, subsequent calls see CONSUMED state).
+	// One-shot invariant end-to-end over HTTP: 8 goroutines verify the
+	// same token against a real store; exactly one may get 200.
 	const (
 		mac   = "aa:bb:cc:dd:ee:01"
-		token = "concurrent-tok"
-		n     = 8
+		labID = "race-lab"
 	)
-	ms := newMockStore()
-	ms.leases[token] = &store.Lease{
-		Token:     token,
-		NodeMAC:   mac,
-		Mode:      store.ModeCapture,
-		State:     store.LeasePending,
-		ExpiresAt: time.Now().Add(time.Hour),
-	}
-	ms.nodes[mac] = armedNode(mac, store.StateArmedCapture)
+	s := testStore(t)
+	mustCreateLab(t, s, labID)
+	mustRegisterNode(t, s, labID, mac, store.StateArmedCapture)
+	l := mustCreateLease(t, s, mac, labID, store.ModeCapture, "", time.Now().Add(time.Hour))
 
-	results := make(chan int, n)
-	for i := 0; i < n; i++ {
+	srv := New(s, ":0", "")
+	const racers = 8
+	codes := make(chan int, racers)
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			req := httptest.NewRequest("POST", "/api/v1/tasks/verify",
-				strings.NewReader(`{"token":"concurrent-tok"}`))
+				strings.NewReader(`{"token":"`+l.Token+`"}`))
 			rec := httptest.NewRecorder()
-			New(ms, ":0", "").ServeHTTP(rec, req)
-			results <- rec.Code
+			srv.ServeHTTP(rec, req)
+			codes <- rec.Code
 		}()
 	}
+	wg.Wait()
+	close(codes)
 
-	succeeded := 0
-	for i := 0; i < n; i++ {
-		code := <-results
-		if code == http.StatusOK {
-			succeeded++
+	okCount, forbiddenCount := 0, 0
+	for c := range codes {
+		switch c {
+		case http.StatusOK:
+			okCount++
+		case http.StatusForbidden:
+			forbiddenCount++
+		default:
+			t.Errorf("unexpected status %d from verify racer", c)
 		}
 	}
-	if succeeded != 1 {
-		t.Errorf("expected exactly 1 successful verify out of %d, got %d", n, succeeded)
+	if okCount != 1 || forbiddenCount != racers-1 {
+		t.Errorf("verify: %d ok / %d forbidden out of %d racers, want 1 / %d",
+			okCount, forbiddenCount, racers, racers-1)
 	}
 }
 
-// --- CompleteHandler tests ---
+// --- CompleteHandler tests (real store) ---
 
-func TestCompleteHandler(t *testing.T) {
-	const (
-		mac    = "aa:bb:cc:dd:ee:ff"
-		tokOK  = "consumed-token"
-		tokBad = "bad-token"
-	)
+func TestCompleteHandlerBadRequest(t *testing.T) {
+	srv := New(testStore(t), ":0", "")
 
-	tests := []struct {
-		name       string
-		body       string
-		leases     map[string]*store.Lease
-		nodes      map[string]*store.Node
-		wantStatus int
-		wantBody   string
-	}{
-		{
-			name:       "missing token",
-			body:       `{"success":true}`,
-			leases:     nil,
-			nodes:      nil,
-			wantStatus: http.StatusBadRequest,
-			wantBody:   "missing token\n",
-		},
-		{
-			name:       "missing success",
-			body:       `{"token":"tok"}`,
-			leases:     nil,
-			nodes:      nil,
-			wantStatus: http.StatusBadRequest,
-			wantBody:   "missing success flag\n",
-		},
-		{
-			name:       "malformed JSON",
-			body:       `{bad}`,
-			leases:     nil,
-			nodes:      nil,
-			wantStatus: http.StatusBadRequest,
-			wantBody:   "invalid JSON body\n",
-		},
-		{
-			name:       "unknown token",
-			body:       `{"token":"nope","success":true}`,
-			leases:     nil,
-			nodes:      nil,
-			wantStatus: http.StatusBadRequest,
-			wantBody:   "sha256_manifest required for success\n",
-		},
-		{
-			name:       "token not consumed",
-			body:       `{"token":"pending","success":true}`,
-			leases:     map[string]*store.Lease{"pending": activeLease("pending")},
-			nodes:      nil,
-			wantStatus: http.StatusBadRequest,
-			wantBody:   "sha256_manifest required for success\n",
-		},
-		{
-			name:       "unknown token with manifest",
-			body:       `{"token":"nope","success":true,"sha256_manifest":"sha256abc"}`,
-			leases:     nil,
-			nodes:      nil,
-			wantStatus: http.StatusForbidden,
-			wantBody:   "forbidden\n",
-		},
-		{
-			name:       "token not consumed with manifest",
-			body:       `{"token":"pending","success":true,"sha256_manifest":"sha256abc"}`,
-			leases:     map[string]*store.Lease{"pending": activeLease("pending")},
-			nodes:      nil,
-			wantStatus: http.StatusForbidden,
-			wantBody:   "forbidden\n",
-		},
-		{
-			name:       "success without manifest",
-			body:       `{"token":"consumed-token","success":true}`,
-			leases:     map[string]*store.Lease{tokOK: {Token: tokOK, State: store.LeaseConsumed, NodeMAC: mac}},
-			nodes:      map[string]*store.Node{mac: armedNode(mac, store.StateStreaming)},
-			wantStatus: http.StatusBadRequest,
-			wantBody:   "sha256_manifest required for success\n",
-		},
-		{
-			name:       "successful capture complete",
-			body:       `{"token":"consumed-token","success":true,"sha256_manifest":"sha256abc"}`,
-			leases:     map[string]*store.Lease{tokOK: {Token: tokOK, State: store.LeaseConsumed, NodeMAC: mac, Mode: store.ModeCapture}},
-			nodes:      map[string]*store.Node{mac: armedNode(mac, store.StateStreaming)},
-			wantStatus: http.StatusOK,
-			wantBody:   `{"status":"ok"}` + "\n",
-		},
-		{
-			name:       "failed task",
-			body:       `{"token":"consumed-token","success":false}`,
-			leases:     map[string]*store.Lease{tokOK: {Token: tokOK, State: store.LeaseConsumed, NodeMAC: mac, Mode: store.ModeCapture}},
-			nodes:      map[string]*store.Node{mac: armedNode(mac, store.StateStreaming)},
-			wantStatus: http.StatusOK,
-			wantBody:   `{"status":"ok"}` + "\n",
-		},
+	tests := []struct{ name, body, wantBody string }{
+		{"malformed JSON", `{bad}`, "{\"error\":\"invalid JSON body\"}\n"},
+		{"missing token", `{"success":true}`, "{\"error\":\"missing token\"}\n"},
+		{"missing success", `{"token":"tok"}`, "{\"error\":\"missing success flag\"}\n"},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ms := newMockStore()
-			for k, v := range tt.leases {
-				ms.leases[k] = v
+			rec := postJSON(t, srv, "/api/v1/tasks/complete", tt.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
 			}
-			for k, v := range tt.nodes {
-				ms.nodes[k] = v
-			}
-
-			req := httptest.NewRequest("POST", "/api/v1/tasks/complete", strings.NewReader(tt.body))
-			rec := httptest.NewRecorder()
-			New(ms, ":0", "").ServeHTTP(rec, req)
-
-			if rec.Code != tt.wantStatus {
-				t.Errorf("status = %d, want %d", rec.Code, tt.wantStatus)
-			}
-			got := rec.Body.String()
-			if got != tt.wantBody {
-				t.Errorf("body = %q, want %q", got, tt.wantBody)
+			if rec.Body.String() != tt.wantBody {
+				t.Errorf("body = %q, want %q", rec.Body.String(), tt.wantBody)
 			}
 		})
 	}
+}
+
+func TestCompleteHandlerRejections(t *testing.T) {
+	const (
+		mac   = "aa:bb:cc:dd:ee:ff"
+		labID = "complete-lab"
+	)
+	const wantForbidden = "{\"error\":\"forbidden\"}\n"
+
+	t.Run("unknown token", func(t *testing.T) {
+		s := testStore(t)
+		// Regression: a mode-agnostic "manifest required" 400 check used
+		// to fire before token validation, masking unknown tokens with
+		// the wrong status. Token validation comes first; the manifest is
+		// optional in US-003.
+		for _, body := range []string{
+			`{"token":"nope","success":true}`,
+			`{"token":"nope","success":true,"sha256_manifest":"sha256:x"}`,
+		} {
+			rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete", body)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("body %s: status = %d, want %d", body, rec.Code, http.StatusForbidden)
+			}
+			if rec.Body.String() != wantForbidden {
+				t.Errorf("body %s: %q, want %q", body, rec.Body.String(), wantForbidden)
+			}
+		}
+	})
+
+	t.Run("unverified token", func(t *testing.T) {
+		s := testStore(t)
+		mustCreateLab(t, s, labID)
+		mustRegisterNode(t, s, labID, mac, store.StateArmedCapture)
+		l := mustCreateLease(t, s, mac, labID, store.ModeCapture, "", time.Now().Add(time.Hour))
+
+		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete",
+			`{"token":"`+l.Token+`","success":true}`)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d (body %q)", rec.Code, http.StatusForbidden, rec.Body.String())
+		}
+
+		// Nothing mutated: node still armed, lease still PENDING.
+		n, err := s.GetNode(context.Background(), mac)
+		if err != nil || n.State != store.StateArmedCapture {
+			t.Errorf("node = %+v (err %v), want ARMED_CAPTURE after rejected complete", n, err)
+		}
+		gl, err := s.GetLease(context.Background(), l.Token)
+		if err != nil || gl.State != store.LeasePending {
+			t.Errorf("lease = %+v (err %v), want PENDING after rejected complete", gl, err)
+		}
+	})
+}
+
+func TestCompleteHandlerSuccess(t *testing.T) {
+	const (
+		mac   = "aa:bb:cc:dd:ee:ff"
+		labID = "complete-lab"
+	)
+
+	// verified arms a node, creates a lease, and verifies it so the token
+	// is CONSUMED and the node STREAMING — the only completable state.
+	verified := func(t *testing.T, s *store.Store, mode string) *store.Lease {
+		t.Helper()
+		nodeState := store.StateArmedCapture
+		if mode == store.ModeDeploy {
+			nodeState = store.StateArmedDeploy
+		}
+		mustCreateLab(t, s, labID)
+		mustRegisterNode(t, s, labID, mac, nodeState)
+		l := mustCreateLease(t, s, mac, labID, mode, "", time.Now().Add(time.Hour))
+		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/verify", `{"token":"`+l.Token+`"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("verify status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+		}
+		return l
+	}
+
+	countRevisions := func(t *testing.T, s *store.Store) int {
+		t.Helper()
+		var n int
+		if err := s.DB().QueryRow(`SELECT COUNT(*) FROM revisions WHERE node_mac = ?`, mac).Scan(&n); err != nil {
+			t.Fatalf("count revisions: %v", err)
+		}
+		return n
+	}
+
+	t.Run("deploy success without manifest", func(t *testing.T) {
+		// Regression guard: the manifest is optional for DEPLOY (and for
+		// captures in US-003); a blanket 400 used to reject this.
+		s := testStore(t)
+		l := verified(t, s, store.ModeDeploy)
+
+		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete",
+			`{"token":"`+l.Token+`","success":true}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+		}
+		if want := "{\"node_state\":\"IDLE\",\"status\":\"ok\"}\n"; rec.Body.String() != want {
+			t.Errorf("body = %q, want %q", rec.Body.String(), want)
+		}
+		n, err := s.GetNode(context.Background(), mac)
+		if err != nil || n.State != store.StateIdle {
+			t.Errorf("node = %+v (err %v), want IDLE", n, err)
+		}
+	})
+
+	t.Run("capture success with manifest commits revision", func(t *testing.T) {
+		s := testStore(t)
+		l := verified(t, s, store.ModeCapture)
+
+		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete",
+			`{"token":"`+l.Token+`","success":true,"sha256_manifest":"sha256:abc123"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+		}
+		if want := "{\"node_state\":\"IDLE\",\"status\":\"ok\"}\n"; rec.Body.String() != want {
+			t.Errorf("body = %q, want %q", rec.Body.String(), want)
+		}
+		if n := countRevisions(t, s); n != 1 {
+			t.Errorf("revisions = %d, want 1", n)
+		}
+		gl, err := s.GetLease(context.Background(), l.Token)
+		if err != nil || gl.State != store.LeaseCompleted {
+			t.Errorf("lease = %+v (err %v), want COMPLETED", gl, err)
+		}
+	})
+
+	t.Run("capture success without manifest", func(t *testing.T) {
+		s := testStore(t)
+		l := verified(t, s, store.ModeCapture)
+
+		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete",
+			`{"token":"`+l.Token+`","success":true}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+		}
+		if n := countRevisions(t, s); n != 0 {
+			t.Errorf("revisions = %d, want 0 (no manifest provided)", n)
+		}
+	})
+
+	t.Run("failure halts the node", func(t *testing.T) {
+		s := testStore(t)
+		l := verified(t, s, store.ModeCapture)
+
+		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete",
+			`{"token":"`+l.Token+`","success":false}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+		}
+		if want := "{\"node_state\":\"ERROR_HALT\",\"status\":\"ok\"}\n"; rec.Body.String() != want {
+			t.Errorf("body = %q, want %q", rec.Body.String(), want)
+		}
+		n, err := s.GetNode(context.Background(), mac)
+		if err != nil || n.State != store.StateErrorHalt {
+			t.Errorf("node = %+v (err %v), want ERROR_HALT", n, err)
+		}
+		gl, err := s.GetLease(context.Background(), l.Token)
+		if err != nil || gl.State != store.LeaseFailed {
+			t.Errorf("lease = %+v (err %v), want FAILED", gl, err)
+		}
+	})
+
+	t.Run("double complete", func(t *testing.T) {
+		s := testStore(t)
+		l := verified(t, s, store.ModeCapture)
+		srv := New(s, ":0", "")
+
+		body := `{"token":"` + l.Token + `","success":true}`
+		if rec := postJSON(t, srv, "/api/v1/tasks/complete", body); rec.Code != http.StatusOK {
+			t.Fatalf("first complete status = %d, want 200", rec.Code)
+		}
+		if rec := postJSON(t, srv, "/api/v1/tasks/complete", body); rec.Code != http.StatusForbidden {
+			t.Errorf("second complete status = %d, want 403", rec.Code)
+		}
+	})
 }
 
 func TestCompleteHandlerInvalidMethod(t *testing.T) {
@@ -799,28 +962,6 @@ func TestCompleteHandlerInvalidMethod(t *testing.T) {
 		t.Errorf("GET /api/v1/tasks/complete status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
 	}
 }
-
-func TestCompleteHandlerEmptySuccessTrue(t *testing.T) {
-	// success=false with empty sha256_manifest should succeed (manifest only required for success=true).
-	ms := newMockStore()
-	ms.leases["tok"] = &store.Lease{
-		Token:   "tok",
-		State:   store.LeaseConsumed,
-		NodeMAC: "aa:bb:cc:dd:ee:ff",
-		Mode:    store.ModeCapture,
-	}
-	ms.nodes["aa:bb:cc:dd:ee:ff"] = armedNode("aa:bb:cc:dd:ee:ff", store.StateStreaming)
-
-	req := httptest.NewRequest("POST", "/api/v1/tasks/complete",
-		strings.NewReader(`{"token":"tok","success":false}`))
-	rec := httptest.NewRecorder()
-	New(ms, ":0", "").ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Errorf("complete with success=false status = %d, want %d", rec.Code, http.StatusOK)
-	}
-}
-
 func TestServerStartStop(t *testing.T) {
 	ms := newMockStore()
 	ln, err := net.Listen("tcp", ":0")
