@@ -71,3 +71,30 @@ verification output, and any environment deviations.
   subagent model; US-002 delegated to a worker in worktree
   /data/opencode/worktree/64da70/us-002-ipxe. Orchestrator (this session)
   reviews diffs, re-runs gates, and merges delegated work.
+
+[US-002] 2026-12-06 — Fail-Closed Dynamic iPXE Endpoint (delegated to V100)
+- First delegated story: worker ran on v100/qwen3.6-35b-a3b. It completed
+  the implementation but drifted from its assigned worktree (committed at
+  /tmp/us-002-ipxe, branch us-002-ipxe; left partial drafts in the prepared
+  worktree and an uncommitted draft in the main workspace). Both drafts
+  discarded after review; the committed version superseded them.
+- Orchestrator review found 4 acceptance-criteria deviations, fixed in
+  7dd2a37: (1) arch was read from node.TargetDevID (a disk serial!) instead
+  of the validated arch query param — x86_64/amd64 and aarch64/arm64 now
+  normalize; (2) script paths corrected to /boot/kernel/<arch>/vmlinuz +
+  /boot/initrd/<arch>/worker.cpio.gz (worker emitted a hallucinated /csls
+  prefix and initrd.img); (3) removed unauthenticated /admin/prepare stub
+  (scope creep); (4) labmanager.server kernel arg now from -server-url flag
+  with Host-header fallback. Plus: defense-in-depth lease expiry check in
+  the handler, expired-lease fail-closed tests (criterion 4 gap), daemon
+  -db default changed from :memory: to the real DB path, Bootable(state)
+  replaces HasPendingLease(state, true).
+- Fail-closed invariant verified byte-exact: 200 + text/plain +
+  "#!ipxe\nexit\n" (12 bytes) for missing/malformed/unregistered MAC,
+  IDLE/STREAMING/ERROR_HALT, missing/unsupported arch, missing/expired
+  lease. Script emitted only for ARMED_CAPTURE/ARMED_DEPLOY + active lease.
+- Gates (re-run independently in main workspace): gofmt, go vet,
+  go test -race (ipxe/server/store all ok), shellcheck — all exit 0.
+  Daemon smoke-tested over real HTTP. PRD.json US-002 passes: true.
+- Merged via rebase + fast-forward: 5374d98 (feat, worker) + 7dd2a37
+  (review fixes). Issue #2 closed with summary.

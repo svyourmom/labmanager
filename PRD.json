@@ -23,7 +23,11 @@
       "make test-e2e-pxe (headless QEMU + OVMF)",
       "make docker (docker build -t labmanagerd:test .)"
     ],
-    "milestone_points": ["after US-006", "after US-010", "after US-012"],
+    "milestone_points": [
+      "after US-006",
+      "after US-010",
+      "after US-012"
+    ],
     "notes": "Every applicable per-story gate must exit 0 before a story may be marked passes:true. Milestone gates run at phase boundaries, not per story; if the environment cannot run one (e.g. no container runtime), record the deviation in progress.txt instead of faking a pass."
   },
   "stories": [
@@ -51,7 +55,7 @@
         "Return valid iPXE script loading vmlinuz and worker.cpio.gz with kernel arguments labmanager.server, labmanager.token, labmanager.mac, and console=ttyS0 only when an active ARMED_CAPTURE or ARMED_DEPLOY lease exists.",
         "HTTP integration tests assert exact byte responses across all node states."
       ],
-      "passes": false
+      "passes": true
     },
     {
       "id": "US-003",
