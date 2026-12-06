@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/svyourmom/labmanager/internal/imaging"
 	"github.com/svyourmom/labmanager/internal/ipxe"
 	"github.com/svyourmom/labmanager/internal/store"
 )
@@ -18,30 +19,33 @@ type nodeStore interface {
 	GetNode(ctx context.Context, mac string) (*store.Node, error)
 	LatestPendingLease(ctx context.Context, mac string) (*store.Lease, error)
 	VerifyLease(ctx context.Context, token string, now time.Time) (*store.Lease, *store.Node, error)
-	CompleteTask(ctx context.Context, token string, success bool, now time.Time, sha256Manifest string) (string, error)
+	CompleteTask(ctx context.Context, token string, success bool, now time.Time, sha256Manifest string, imgStore *imaging.Store) (string, error)
 }
 
 // Server is the HTTP API server.
 type Server struct {
-	httpr     *http.ServeMux
-	srv       *http.Server
-	store     nodeStore
-	serverURL string // public base URL advertised to workers; falls back to the request Host when empty
+	httpr        *http.ServeMux
+	srv          *http.Server
+	store        nodeStore
+	imagingStore *imaging.Store
+	serverURL    string // public base URL advertised to workers; falls back to the request Host when empty
 }
 
 // New creates a new Server backed by the given store. serverURL is the base
 // URL advertised to PXE clients via the labmanager.server kernel argument
 // (e.g. "http://10.0.0.1:8080"); when empty, the request's Host header is
-// used instead.
-func New(st nodeStore, addr, serverURL string) *Server {
+// used instead. imagingStore is the imaging store for serving partition
+// artifacts; it may be nil when imaging is not yet enabled.
+func New(st nodeStore, img *imaging.Store, addr, serverURL string) *Server {
 	srv := &Server{
 		httpr: http.NewServeMux(),
 		srv: &http.Server{
 			Addr:        addr,
 			ReadTimeout: 5 * time.Second,
 		},
-		store:     st,
-		serverURL: serverURL,
+		store:        st,
+		imagingStore: img,
+		serverURL:    serverURL,
 	}
 	srv.registerRoutes()
 	srv.srv.Handler = srv
@@ -53,9 +57,29 @@ func (s *Server) registerRoutes() {
 	s.httpr.HandleFunc("/boot/ipxe", s.handleBootIPXE)
 	s.httpr.HandleFunc("/api/v1/tasks/verify", s.VerifyHandler)
 	s.httpr.HandleFunc("/api/v1/tasks/complete", s.CompleteHandler)
+	// Imaging store endpoints (served when an imaging store is configured).
+	if s.imagingStore != nil {
+		streamH := &imaging.StreamHandler{
+			Store:         s.imagingStore,
+			ValidateToken: s.verifyToken,
+		}
+		s.httpr.HandleFunc("/api/v1/images/stream", streamH.ServeHTTP)
+		artifactH := &imaging.ArtifactHandler{
+			Store: s.imagingStore,
+		}
+		s.httpr.HandleFunc("/api/v1/images/artifact", artifactH.ServeHTTP)
+	}
 }
 
 // ServeHTTP implements http.Handler.
+func (s *Server) verifyToken(token string) (labID, nodeMAC string, err error) {
+	lease, node, verr := s.store.VerifyLease(context.Background(), token, time.Now().UTC())
+	if verr != nil {
+		return "", "", verr
+	}
+	return lease.LabID, node.MAC, nil
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.httpr.ServeHTTP(w, r)
 }
@@ -281,7 +305,7 @@ func (s *Server) CompleteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nodeState, err := s.store.CompleteTask(r.Context(), req.Token, *req.Success, time.Now().UTC(), req.SHA256Manifest)
+	nodeState, err := s.store.CompleteTask(r.Context(), req.Token, *req.Success, time.Now().UTC(), req.SHA256Manifest, s.imagingStore)
 	if err != nil {
 		writeJSONError(w, http.StatusForbidden, "forbidden")
 		return

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/svyourmom/labmanager/internal/imaging"
 )
 
 // nullableRevisionID maps the empty string to SQL NULL (FK semantics:
@@ -285,7 +287,11 @@ func (s *Store) VerifyLease(ctx context.Context, token string, now time.Time) (*
 // never verified, and double completions return errors wrapping
 // ErrNotFound; the lease UPDATE is conditioned on state = 'CONSUMED', so
 // concurrent completers cannot both win.
-func (s *Store) CompleteTask(ctx context.Context, token string, success bool, now time.Time, sha256Manifest string) (string, error) {
+//
+// imgStore, when non-nil, is used to promote staged partition blobs into
+// a revision directory on successful CAPTURE completions. It is called
+// after the DB commit so that the revision row is guaranteed to exist.
+func (s *Store) CompleteTask(ctx context.Context, token string, success bool, now time.Time, sha256Manifest string, imgStore *imaging.Store) (string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", fmt.Errorf("store: begin complete tx: %w", err)
@@ -340,6 +346,8 @@ func (s *Store) CompleteTask(ctx context.Context, token string, success bool, no
 
 	// For successful CAPTURE leases carrying a manifest, commit the
 	// revision metadata in the same transaction.
+	var revID string
+	var seq int
 	if success && l.Mode == ModeCapture && sha256Manifest != "" {
 		rev := &Revision{
 			LabID:          l.LabID,
@@ -349,11 +357,23 @@ func (s *Store) CompleteTask(ctx context.Context, token string, success bool, no
 		if err := s.createRevisionTx(ctx, tx, rev); err != nil {
 			return "", fmt.Errorf("store: create revision: %w", err)
 		}
+		revID = rev.ID
+		seq = rev.Seq
 	}
 
 	if err := tx.Commit(); err != nil {
 		return "", fmt.Errorf("store: commit complete: %w", err)
 	}
+
+	// Promote staged partition blobs into the revision directory after
+	// the DB commit is confirmed. imgStore is nil when imaging is not
+	// yet enabled.
+	if success && l.Mode == ModeCapture && imgStore != nil && revID != "" {
+		if _, err := imgStore.CompleteTask(token, l.LabID, l.NodeMAC, seq, sha256Manifest); err != nil {
+			return "", fmt.Errorf("imaging complete task: %w", err)
+		}
+	}
+
 	return nodeState, nil
 }
 

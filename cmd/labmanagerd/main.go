@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/svyourmom/labmanager/internal/imaging"
 	"github.com/svyourmom/labmanager/internal/server"
 	"github.com/svyourmom/labmanager/internal/store"
 )
@@ -22,6 +23,7 @@ func main() {
 		dbPath    = flag.String("db", "/var/lib/labmanager/db/labmanager.db", "SQLite database path (':memory:' allowed for testing)")
 		addr      = flag.String("addr", ":8080", "HTTP server listen address")
 		serverURL = flag.String("server-url", "", "public base URL advertised to PXE clients (labmanager.server kernel arg); defaults to the request Host header")
+		imagesDir = flag.String("images", "/var/lib/labmanager/images", "imaging store root directory for revision promotion")
 	)
 	flag.Parse()
 
@@ -32,8 +34,14 @@ func main() {
 	}
 	defer s.Close()
 
+	// Open the imaging store for partition blob promotion.
+	imgStore, err := imaging.New(*imagesDir)
+	if err != nil {
+		log.Fatalf("imaging store open: %v", err)
+	}
+
 	// Create and start the HTTP server.
-	srv := server.New(s, *addr, *serverURL)
+	srv := server.New(s, imgStore, *addr, *serverURL)
 	go func() {
 		log.Printf("labmanagerd: listening on %s", *addr)
 		if err := srv.Start(); err != nil {

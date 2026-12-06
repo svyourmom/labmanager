@@ -176,7 +176,7 @@ func TestCompleteTaskCaptureWithManifest(t *testing.T) {
 		t.Fatalf("VerifyLease: %v", err)
 	}
 
-	state, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "sha256:deadbeef")
+	state, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "sha256:deadbeef", nil)
 	if err != nil {
 		t.Fatalf("CompleteTask: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestCompleteTaskVariants(t *testing.T) {
 	t.Run("capture without manifest is allowed", func(t *testing.T) {
 		// US-003 keeps the manifest optional; US-004 makes it mandatory.
 		s, l := verified(t, ModeCapture)
-		state, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "")
+		state, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "", nil)
 		if err != nil {
 			t.Fatalf("CompleteTask: %v", err)
 		}
@@ -244,7 +244,7 @@ func TestCompleteTaskVariants(t *testing.T) {
 
 	t.Run("deploy ignores manifest", func(t *testing.T) {
 		s, l := verified(t, ModeDeploy)
-		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "sha256:x"); err != nil {
+		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "sha256:x", nil); err != nil {
 			t.Fatalf("CompleteTask: %v", err)
 		}
 		if n := countRevisions(t, s, mac); n != 0 {
@@ -254,7 +254,7 @@ func TestCompleteTaskVariants(t *testing.T) {
 
 	t.Run("failure halts the node", func(t *testing.T) {
 		s, l := verified(t, ModeCapture)
-		state, err := s.CompleteTask(ctx, l.Token, false, time.Now(), "")
+		state, err := s.CompleteTask(ctx, l.Token, false, time.Now(), "", nil)
 		if err != nil {
 			t.Fatalf("CompleteTask: %v", err)
 		}
@@ -277,7 +277,7 @@ func TestCompleteTaskVariants(t *testing.T) {
 		armNode(t, s, "lab1", mac, StateArmedCapture)
 		l := mustLease(t, s, mac, "lab1", ModeCapture, "", time.Now().Add(time.Hour))
 
-		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), ""); !errors.Is(err, ErrNotFound) {
+		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "", nil); !errors.Is(err, ErrNotFound) {
 			t.Errorf("err = %v, want ErrNotFound", err)
 		}
 		// Nothing may mutate: node still armed, lease still PENDING.
@@ -289,17 +289,17 @@ func TestCompleteTaskVariants(t *testing.T) {
 
 	t.Run("unknown token", func(t *testing.T) {
 		s := testStore(t)
-		if _, err := s.CompleteTask(ctx, "no-such-token", true, time.Now(), ""); !errors.Is(err, ErrNotFound) {
+		if _, err := s.CompleteTask(ctx, "no-such-token", true, time.Now(), "", nil); !errors.Is(err, ErrNotFound) {
 			t.Errorf("err = %v, want ErrNotFound", err)
 		}
 	})
 
 	t.Run("double complete", func(t *testing.T) {
 		s, l := verified(t, ModeCapture)
-		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), ""); err != nil {
+		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "", nil); err != nil {
 			t.Fatalf("first CompleteTask: %v", err)
 		}
-		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), ""); !errors.Is(err, ErrNotFound) {
+		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "", nil); !errors.Is(err, ErrNotFound) {
 			t.Errorf("second CompleteTask err = %v, want ErrNotFound", err)
 		}
 	})

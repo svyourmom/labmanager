@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/svyourmom/labmanager/internal/imaging"
 	"github.com/svyourmom/labmanager/internal/ipxe"
 	"github.com/svyourmom/labmanager/internal/store"
 )
@@ -76,7 +77,7 @@ func (m *mockStore) VerifyLease(_ context.Context, token string, _ time.Time) (*
 	return l, n, nil
 }
 
-func (m *mockStore) CompleteTask(_ context.Context, token string, success bool, _ time.Time, _ string) (string, error) {
+func (m *mockStore) CompleteTask(_ context.Context, token string, success bool, _ time.Time, _ string, _ *imaging.Store) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	l, ok := m.leases[token]
@@ -275,7 +276,7 @@ func TestHandleBootIPXE(t *testing.T) {
 			req := httptest.NewRequest(tt.method, tt.url, nil)
 			rec := httptest.NewRecorder()
 
-			srv := New(ms, ":0", "")
+			srv := New(ms, nil, ":0", "")
 			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tt.wantStatus {
@@ -304,7 +305,7 @@ func TestHandleBootIPXEValidScriptContent(t *testing.T) {
 	// serverURL empty: falls back to the request Host header.
 	req := httptest.NewRequest("GET", "http://10.0.0.1/boot/ipxe?mac="+mac+"&arch=amd64", nil)
 	rec := httptest.NewRecorder()
-	New(ms, "10.0.0.1", "").ServeHTTP(rec, req)
+	New(ms, nil, "10.0.0.1", "").ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
@@ -325,7 +326,7 @@ func TestHandleBootIPXEValidScriptContent(t *testing.T) {
 	// An explicit serverURL wins over the Host header.
 	req2 := httptest.NewRequest("GET", "http://10.0.0.1/boot/ipxe?mac="+mac+"&arch=amd64", nil)
 	rec2 := httptest.NewRecorder()
-	New(ms, "10.0.0.1", "http://labmanager.internal:8080").ServeHTTP(rec2, req2)
+	New(ms, nil, "10.0.0.1", "http://labmanager.internal:8080").ServeHTTP(rec2, req2)
 	if !strings.Contains(rec2.Body.String(), "labmanager.server=http://labmanager.internal:8080") {
 		t.Errorf("serverURL not advertised in script:\n%s", rec2.Body.String())
 	}
@@ -333,7 +334,7 @@ func TestHandleBootIPXEValidScriptContent(t *testing.T) {
 	// x86_64 normalizes to amd64 in the script paths.
 	req3 := httptest.NewRequest("GET", "http://10.0.0.1/boot/ipxe?mac="+mac+"&arch=x86_64", nil)
 	rec3 := httptest.NewRecorder()
-	New(ms, "10.0.0.1", "").ServeHTTP(rec3, req3)
+	New(ms, nil, "10.0.0.1", "").ServeHTTP(rec3, req3)
 	if !strings.Contains(rec3.Body.String(), "/boot/kernel/amd64/vmlinuz") {
 		t.Errorf("x86_64 not normalized to amd64:\n%s", rec3.Body.String())
 	}
@@ -343,7 +344,7 @@ func TestHandleBootIPXEInvalidMethod(t *testing.T) {
 	ms := newMockStore()
 	req := httptest.NewRequest("POST", "/boot/ipxe?mac=aa:bb:cc:dd:ee:ff", nil)
 	rec := httptest.NewRecorder()
-	srv := New(ms, ":0", "")
+	srv := New(ms, nil, ":0", "")
 	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusMethodNotAllowed {
@@ -355,7 +356,7 @@ func TestHealthHandler(t *testing.T) {
 	ms := newMockStore()
 	req := httptest.NewRequest("GET", "/health", nil)
 	rec := httptest.NewRecorder()
-	srv := New(ms, ":0", "")
+	srv := New(ms, nil, ":0", "")
 	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
@@ -375,7 +376,7 @@ func TestHealthHandlerInvalidMethod(t *testing.T) {
 	ms := newMockStore()
 	req := httptest.NewRequest("POST", "/health", nil)
 	rec := httptest.NewRecorder()
-	srv := New(ms, ":0", "")
+	srv := New(ms, nil, ":0", "")
 	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusMethodNotAllowed {
@@ -388,7 +389,7 @@ func TestUnregisteredEndpoints(t *testing.T) {
 	for _, path := range []string{"/nonexistent", "/admin/prepare"} {
 		req := httptest.NewRequest("GET", path, nil)
 		rec := httptest.NewRecorder()
-		New(ms, ":0", "").ServeHTTP(rec, req)
+		New(ms, nil, ":0", "").ServeHTTP(rec, req)
 
 		// Go's default mux returns 404 for unregistered paths.
 		if rec.Code != http.StatusNotFound {
@@ -406,7 +407,7 @@ func TestMACNormalization(t *testing.T) {
 
 	req := httptest.NewRequest("GET", "/boot/ipxe?mac=AA:BB:CC:DD:EE:FF&arch=amd64", nil)
 	rec := httptest.NewRecorder()
-	New(ms, "10.0.0.1", "").ServeHTTP(rec, req)
+	New(ms, nil, "10.0.0.1", "").ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
@@ -535,7 +536,7 @@ func postJSON(t *testing.T, srv *Server, path, body string) *httptest.ResponseRe
 }
 
 func TestVerifyHandlerBadRequest(t *testing.T) {
-	srv := New(testStore(t), ":0", "")
+	srv := New(testStore(t), nil, ":0", "")
 
 	tests := []struct{ name, body, wantBody string }{
 		{"malformed JSON", `{not json}`, "{\"error\":\"invalid JSON body\"}\n"},
@@ -592,7 +593,7 @@ func TestVerifyHandlerRejections(t *testing.T) {
 				body = `{"token":"` + leaseToken + `"}`
 			}
 
-			rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/verify", body)
+			rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/verify", body)
 			if rec.Code != http.StatusForbidden {
 				t.Fatalf("status = %d, want %d (body %q)", rec.Code, http.StatusForbidden, rec.Body.String())
 			}
@@ -631,7 +632,7 @@ func TestVerifyHandlerSuccessCapture(t *testing.T) {
 	mustRegisterNode(t, s, labID, mac, store.StateArmedCapture)
 	l := mustCreateLease(t, s, mac, labID, store.ModeCapture, "", time.Now().Add(time.Hour))
 
-	rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/verify", `{"token":"`+l.Token+`"}`)
+	rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/verify", `{"token":"`+l.Token+`"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
@@ -668,7 +669,7 @@ func TestVerifyHandlerSuccessDeploy(t *testing.T) {
 	}
 	l := mustCreateLease(t, s, mac, labID, store.ModeDeploy, rev.ID, time.Now().Add(time.Hour))
 
-	rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/verify", `{"token":"`+l.Token+`"}`)
+	rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/verify", `{"token":"`+l.Token+`"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
@@ -699,7 +700,7 @@ func TestVerifyHandlerInvalidMethod(t *testing.T) {
 
 	req := httptest.NewRequest("GET", "/api/v1/tasks/verify?token=tok", nil)
 	rec := httptest.NewRecorder()
-	New(ms, ":0", "").ServeHTTP(rec, req)
+	New(ms, nil, ":0", "").ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("GET /api/v1/tasks/verify status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
@@ -718,7 +719,7 @@ func TestVerifyHandlerConcurrent(t *testing.T) {
 	mustRegisterNode(t, s, labID, mac, store.StateArmedCapture)
 	l := mustCreateLease(t, s, mac, labID, store.ModeCapture, "", time.Now().Add(time.Hour))
 
-	srv := New(s, ":0", "")
+	srv := New(s, nil, ":0", "")
 	const racers = 8
 	codes := make(chan int, racers)
 	var wg sync.WaitGroup
@@ -756,7 +757,7 @@ func TestVerifyHandlerConcurrent(t *testing.T) {
 // --- CompleteHandler tests (real store) ---
 
 func TestCompleteHandlerBadRequest(t *testing.T) {
-	srv := New(testStore(t), ":0", "")
+	srv := New(testStore(t), nil, ":0", "")
 
 	tests := []struct{ name, body, wantBody string }{
 		{"malformed JSON", `{bad}`, "{\"error\":\"invalid JSON body\"}\n"},
@@ -793,7 +794,7 @@ func TestCompleteHandlerRejections(t *testing.T) {
 			`{"token":"nope","success":true}`,
 			`{"token":"nope","success":true,"sha256_manifest":"sha256:x"}`,
 		} {
-			rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete", body)
+			rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/complete", body)
 			if rec.Code != http.StatusForbidden {
 				t.Errorf("body %s: status = %d, want %d", body, rec.Code, http.StatusForbidden)
 			}
@@ -809,7 +810,7 @@ func TestCompleteHandlerRejections(t *testing.T) {
 		mustRegisterNode(t, s, labID, mac, store.StateArmedCapture)
 		l := mustCreateLease(t, s, mac, labID, store.ModeCapture, "", time.Now().Add(time.Hour))
 
-		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete",
+		rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/complete",
 			`{"token":"`+l.Token+`","success":true}`)
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("status = %d, want %d (body %q)", rec.Code, http.StatusForbidden, rec.Body.String())
@@ -844,7 +845,7 @@ func TestCompleteHandlerSuccess(t *testing.T) {
 		mustCreateLab(t, s, labID)
 		mustRegisterNode(t, s, labID, mac, nodeState)
 		l := mustCreateLease(t, s, mac, labID, mode, "", time.Now().Add(time.Hour))
-		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/verify", `{"token":"`+l.Token+`"}`)
+		rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/verify", `{"token":"`+l.Token+`"}`)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("verify status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 		}
@@ -866,7 +867,7 @@ func TestCompleteHandlerSuccess(t *testing.T) {
 		s := testStore(t)
 		l := verified(t, s, store.ModeDeploy)
 
-		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete",
+		rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/complete",
 			`{"token":"`+l.Token+`","success":true}`)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
@@ -884,7 +885,7 @@ func TestCompleteHandlerSuccess(t *testing.T) {
 		s := testStore(t)
 		l := verified(t, s, store.ModeCapture)
 
-		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete",
+		rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/complete",
 			`{"token":"`+l.Token+`","success":true,"sha256_manifest":"sha256:abc123"}`)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
@@ -905,7 +906,7 @@ func TestCompleteHandlerSuccess(t *testing.T) {
 		s := testStore(t)
 		l := verified(t, s, store.ModeCapture)
 
-		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete",
+		rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/complete",
 			`{"token":"`+l.Token+`","success":true}`)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
@@ -919,7 +920,7 @@ func TestCompleteHandlerSuccess(t *testing.T) {
 		s := testStore(t)
 		l := verified(t, s, store.ModeCapture)
 
-		rec := postJSON(t, New(s, ":0", ""), "/api/v1/tasks/complete",
+		rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/complete",
 			`{"token":"`+l.Token+`","success":false}`)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
@@ -940,7 +941,7 @@ func TestCompleteHandlerSuccess(t *testing.T) {
 	t.Run("double complete", func(t *testing.T) {
 		s := testStore(t)
 		l := verified(t, s, store.ModeCapture)
-		srv := New(s, ":0", "")
+		srv := New(s, nil, ":0", "")
 
 		body := `{"token":"` + l.Token + `","success":true}`
 		if rec := postJSON(t, srv, "/api/v1/tasks/complete", body); rec.Code != http.StatusOK {
@@ -956,7 +957,7 @@ func TestCompleteHandlerInvalidMethod(t *testing.T) {
 	ms := newMockStore()
 	req := httptest.NewRequest("GET", "/api/v1/tasks/complete?token=tok", nil)
 	rec := httptest.NewRecorder()
-	New(ms, ":0", "").ServeHTTP(rec, req)
+	New(ms, nil, ":0", "").ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("GET /api/v1/tasks/complete status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
@@ -968,7 +969,7 @@ func TestServerStartStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	srv := New(ms, ln.Addr().String(), "")
+	srv := New(ms, nil, ln.Addr().String(), "")
 
 	errCh := make(chan error, 1)
 	go func() {
