@@ -131,6 +131,26 @@ func (s *Store) ConsumeLease(ctx context.Context, token string, now time.Time) (
 	return l, nil
 }
 
+// LatestPendingLease returns the most recent PENDING, unexpired lease for the
+// given node MAC. It is used by the iPXE endpoint (US-002) to decide whether
+// a node in ARMED state should receive a boot script or a fail-closed body.
+func (s *Store) LatestPendingLease(ctx context.Context, nodeMAC string) (*Lease, error) {
+	mac, err := NormalizeMAC(nodeMAC)
+	if err != nil {
+		return nil, err
+	}
+	l := &Lease{NodeMAC: mac}
+	err = s.db.QueryRowContext(ctx,
+		`SELECT token, node_mac, lab_id, COALESCE(revision_id, ''), mode, state, consumed_at, expires_at, created_at
+		 FROM leases WHERE node_mac = ? AND state = ? AND expires_at > datetime('now')
+		 ORDER BY created_at DESC LIMIT 1`, mac, LeasePending).
+		Scan(&l.Token, &l.NodeMAC, &l.LabID, &l.RevisionID, &l.Mode, &l.State, &l.ConsumedAt, &l.ExpiresAt, &l.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: node %s", ErrNotFound, mac)
+	}
+	return l, err
+}
+
 // SetLeaseState moves a lease to a terminal state (COMPLETED / FAILED /
 // EXPIRED) regardless of its current state, and is used by the task-complete
 // pipeline in US-003.
