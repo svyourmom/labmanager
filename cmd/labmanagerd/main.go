@@ -19,20 +19,21 @@ import (
 
 func main() {
 	var (
-		storePath = flag.String("store", ":memory:", "SQLite database path or :memory:")
+		dbPath    = flag.String("db", "/var/lib/labmanager/db/labmanager.db", "SQLite database path (':memory:' allowed for testing)")
 		addr      = flag.String("addr", ":8080", "HTTP server listen address")
+		serverURL = flag.String("server-url", "", "public base URL advertised to PXE clients (labmanager.server kernel arg); defaults to the request Host header")
 	)
 	flag.Parse()
 
 	// Open the persistent store.
-	s, err := store.Open(*storePath)
+	s, err := store.Open(*dbPath)
 	if err != nil {
 		log.Fatalf("store open: %v", err)
 	}
 	defer s.Close()
 
 	// Create and start the HTTP server.
-	srv := server.New(s, *addr)
+	srv := server.New(s, *addr, *serverURL)
 	go func() {
 		log.Printf("labmanagerd: listening on %s", *addr)
 		if err := srv.Start(); err != nil {

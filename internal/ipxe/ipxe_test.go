@@ -1,6 +1,7 @@
 package ipxe
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -57,17 +58,17 @@ func TestBuildScript(t *testing.T) {
 			// Check that the script contains all required parts.
 			for _, want := range []string{
 				"#!ipxe",
-				"kernel /csls/kernels/",
+				"kernel /boot/kernel/",
 				"/vmlinuz",
-				"initrd /csls/initrds/",
-				"/initrd.img",
+				"initrd /boot/initrd/",
+				"worker.cpio.gz",
 				"console=ttyS0",
 				"labmanager.server=",
 				"labmanager.token=",
 				"labmanager.mac=",
 				"boot",
 			} {
-				if !contains(got, want) {
+				if !strings.Contains(got, want) {
 					t.Errorf("script missing %q in:\n%s", want, got)
 				}
 			}
@@ -83,40 +84,32 @@ func TestBuildScriptContent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildScript(): %v", err)
 	}
-	want := `#!ipxe
-set labserver 10.0.0.1
-set labtoken abc123
-set labmac aa:bb:cc:dd:ee:ff
-
-kernel /csls/kernels/amd64/vmlinuz root=/dev/ram0 console=ttyS0 labmanager.server=10.0.0.1 labmanager.token=abc123 labmanager.mac=aa:bb:cc:dd:ee:ff
-initrd /csls/initrds/amd64/initrd.img
-boot
-`
+	want := "#!ipxe\n" +
+		"kernel /boot/kernel/amd64/vmlinuz labmanager.server=10.0.0.1 labmanager.token=abc123 labmanager.mac=aa:bb:cc:dd:ee:ff console=ttyS0\n" +
+		"initrd /boot/initrd/amd64/worker.cpio.gz\n" +
+		"boot\n"
 	if got != want {
-		t.Errorf("BuildScript() mismatch\ngot:\n%s\nwant:\n%s", got, want)
+		t.Errorf("BuildScript() mismatch\ngot:\n%q\nwant:\n%q", got, want)
 	}
 }
 
-func TestHasPendingLease(t *testing.T) {
+func TestBootable(t *testing.T) {
 	tests := []struct {
-		name       string
-		state      string
-		hasPending bool
-		wantResult bool
+		state string
+		want  bool
 	}{
-		{"nil lease", "ARMED_CAPTURE", false, false},
-		{"nil lease armed_deploy", "ARMED_DEPLOY", false, false},
-		{"idle with lease", "IDLE", true, false},
-		{"streaming with lease", "STREAMING", true, false},
-		{"error_halt with lease", "ERROR_HALT", true, false},
-		{"armed_capture with lease", "ARMED_CAPTURE", true, true},
-		{"armed_deploy with lease", "ARMED_DEPLOY", true, true},
+		{"IDLE", false},
+		{"STREAMING", false},
+		{"ERROR_HALT", false},
+		{"ARMED_CAPTURE", true},
+		{"ARMED_DEPLOY", true},
+		{"", false},
+		{"BOGUS", false},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := HasPendingLease(tt.state, tt.hasPending)
-			if got != tt.wantResult {
-				t.Errorf("HasPendingLease(%q, %v) = %v, want %v", tt.state, tt.hasPending, got, tt.wantResult)
+		t.Run(tt.state, func(t *testing.T) {
+			if got := Bootable(tt.state); got != tt.want {
+				t.Errorf("Bootable(%q) = %v, want %v", tt.state, got, tt.want)
 			}
 		})
 	}
@@ -127,17 +120,4 @@ func TestFailClosedBody(t *testing.T) {
 	if FailClosedBody != want {
 		t.Errorf("FailClosedBody = %q, want %q", FailClosedBody, want)
 	}
-}
-
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > len(substr) && (s[:len(substr)] == substr || s[len(s)-len(substr):] == substr || findSubstring(s, substr)))
-}
-
-func findSubstring(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
 }

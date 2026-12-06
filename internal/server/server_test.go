@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -46,7 +45,25 @@ func (m *mockStore) LatestPendingLease(_ context.Context, mac string) (*store.Le
 	return l, nil
 }
 
+// activeLease returns a PENDING lease that has not expired.
+func activeLease(token string) *store.Lease {
+	return &store.Lease{Token: token, State: store.LeasePending, ExpiresAt: time.Now().Add(time.Hour)}
+}
+
+// armedNode returns a registered node in an armed state. TargetDevID is
+// deliberately a realistic disk serial: the boot architecture must come from
+// the arch query parameter, never from the node record.
+func armedNode(mac, state string) *store.Node {
+	return &store.Node{
+		MAC:         mac,
+		TargetDevID: "ata-WDC_WD10EZEX-08WN4A0_WD-WMC4N1234567",
+		State:       state,
+		LabID:       "test-lab",
+	}
+}
+
 func TestHandleBootIPXE(t *testing.T) {
+	const mac = "aa:bb:cc:dd:ee:ff"
 	tests := []struct {
 		name        string
 		url         string
@@ -59,7 +76,7 @@ func TestHandleBootIPXE(t *testing.T) {
 	}{
 		{
 			name:        "missing mac parameter",
-			url:         "/boot/ipxe",
+			url:         "/boot/ipxe?arch=amd64",
 			method:      "GET",
 			wantStatus:  http.StatusOK,
 			wantBody:    ipxe.FailClosedBody,
@@ -67,7 +84,7 @@ func TestHandleBootIPXE(t *testing.T) {
 		},
 		{
 			name:        "malformed mac",
-			url:         "/boot/ipxe?mac=not-a-mac",
+			url:         "/boot/ipxe?mac=not-a-mac&arch=amd64",
 			method:      "GET",
 			wantStatus:  http.StatusOK,
 			wantBody:    ipxe.FailClosedBody,
@@ -75,7 +92,7 @@ func TestHandleBootIPXE(t *testing.T) {
 		},
 		{
 			name:        "unregistered mac",
-			url:         "/boot/ipxe?mac=aa:bb:cc:dd:ee:ff",
+			url:         "/boot/ipxe?mac=" + mac + "&arch=amd64",
 			method:      "GET",
 			node:        nil,
 			wantStatus:  http.StatusOK,
@@ -84,70 +101,112 @@ func TestHandleBootIPXE(t *testing.T) {
 		},
 		{
 			name:        "idle node",
-			url:         "/boot/ipxe?mac=aa:bb:cc:dd:ee:ff",
+			url:         "/boot/ipxe?mac=" + mac + "&arch=amd64",
 			method:      "GET",
-			node:        &store.Node{MAC: "aa:bb:cc:dd:ee:ff", TargetDevID: "amd64"},
-			lease:       &store.Lease{Token: "tok"},
+			node:        armedNode(mac, store.StateIdle),
+			lease:       activeLease("tok"),
 			wantStatus:  http.StatusOK,
 			wantBody:    ipxe.FailClosedBody,
 			wantContent: "text/plain",
 		},
 		{
 			name:        "error_halt node",
-			url:         "/boot/ipxe?mac=aa:bb:cc:dd:ee:ff",
+			url:         "/boot/ipxe?mac=" + mac + "&arch=amd64",
 			method:      "GET",
-			node:        &store.Node{MAC: "aa:bb:cc:dd:ee:ff", TargetDevID: "amd64", State: store.StateErrorHalt},
-			lease:       &store.Lease{Token: "tok"},
+			node:        armedNode(mac, store.StateErrorHalt),
+			lease:       activeLease("tok"),
 			wantStatus:  http.StatusOK,
 			wantBody:    ipxe.FailClosedBody,
 			wantContent: "text/plain",
 		},
 		{
 			name:        "streaming node",
-			url:         "/boot/ipxe?mac=aa:bb:cc:dd:ee:ff",
+			url:         "/boot/ipxe?mac=" + mac + "&arch=amd64",
 			method:      "GET",
-			node:        &store.Node{MAC: "aa:bb:cc:dd:ee:ff", TargetDevID: "amd64", State: store.StateStreaming},
-			lease:       &store.Lease{Token: "tok"},
+			node:        armedNode(mac, store.StateStreaming),
+			lease:       activeLease("tok"),
 			wantStatus:  http.StatusOK,
 			wantBody:    ipxe.FailClosedBody,
 			wantContent: "text/plain",
 		},
 		{
 			name:        "armed_capture with pending lease",
-			url:         "/boot/ipxe?mac=aa:bb:cc:dd:ee:ff",
+			url:         "/boot/ipxe?mac=" + mac + "&arch=amd64",
 			method:      "GET",
-			node:        &store.Node{MAC: "aa:bb:cc:dd:ee:ff", TargetDevID: "amd64", State: store.StateArmedCapture},
-			lease:       &store.Lease{Token: "abc123"},
+			node:        armedNode(mac, store.StateArmedCapture),
+			lease:       activeLease("abc123"),
 			wantStatus:  http.StatusOK,
+			wantBody:    "", // script content asserted in TestHandleBootIPXEValidScriptContent
 			wantContent: "text/plain",
 		},
 		{
 			name:        "armed_deploy with pending lease",
-			url:         "/boot/ipxe?mac=11:22:33:44:55:66",
+			url:         "/boot/ipxe?mac=11:22:33:44:55:66&arch=arm64",
 			method:      "GET",
-			node:        &store.Node{MAC: "11:22:33:44:55:66", TargetDevID: "arm64", State: store.StateArmedDeploy},
-			lease:       &store.Lease{Token: "xyz789"},
+			node:        armedNode("11:22:33:44:55:66", store.StateArmedDeploy),
+			lease:       activeLease("xyz789"),
 			wantStatus:  http.StatusOK,
+			wantBody:    "",
 			wantContent: "text/plain",
 		},
 		{
 			name:        "armed_capture no lease",
-			url:         "/boot/ipxe?mac=aa:bb:cc:dd:ee:ff",
+			url:         "/boot/ipxe?mac=" + mac + "&arch=amd64",
 			method:      "GET",
-			node:        &store.Node{MAC: "aa:bb:cc:dd:ee:ff", TargetDevID: "amd64", State: store.StateArmedCapture},
+			node:        armedNode(mac, store.StateArmedCapture),
 			lease:       nil,
 			wantStatus:  http.StatusOK,
 			wantBody:    ipxe.FailClosedBody,
 			wantContent: "text/plain",
 		},
 		{
-			name:        "unsupported arch",
-			url:         "/boot/ipxe?mac=aa:bb:cc:dd:ee:ff",
+			name:        "armed_capture expired lease",
+			url:         "/boot/ipxe?mac=" + mac + "&arch=amd64",
 			method:      "GET",
-			node:        &store.Node{MAC: "aa:bb:cc:dd:ee:ff", TargetDevID: "riscv64"},
-			lease:       &store.Lease{Token: "tok"},
+			node:        armedNode(mac, store.StateArmedCapture),
+			lease:       &store.Lease{Token: "tok", State: store.LeasePending, ExpiresAt: time.Now().Add(-time.Hour)},
 			wantStatus:  http.StatusOK,
 			wantBody:    ipxe.FailClosedBody,
+			wantContent: "text/plain",
+		},
+		{
+			name:        "missing arch parameter",
+			url:         "/boot/ipxe?mac=" + mac,
+			method:      "GET",
+			node:        armedNode(mac, store.StateArmedCapture),
+			lease:       activeLease("tok"),
+			wantStatus:  http.StatusOK,
+			wantBody:    ipxe.FailClosedBody,
+			wantContent: "text/plain",
+		},
+		{
+			name:        "unsupported arch",
+			url:         "/boot/ipxe?mac=" + mac + "&arch=riscv64",
+			method:      "GET",
+			node:        armedNode(mac, store.StateArmedCapture),
+			lease:       activeLease("tok"),
+			wantStatus:  http.StatusOK,
+			wantBody:    ipxe.FailClosedBody,
+			wantContent: "text/plain",
+		},
+		{
+			name:        "arch x86_64 accepted as amd64",
+			url:         "/boot/ipxe?mac=" + mac + "&arch=x86_64",
+			method:      "GET",
+			node:        armedNode(mac, store.StateArmedCapture),
+			lease:       activeLease("tok"),
+			wantStatus:  http.StatusOK,
+			wantBody:    "",
+			wantContent: "text/plain",
+		},
+		{
+			name:        "arch aarch64 accepted as arm64",
+			url:         "/boot/ipxe?mac=" + mac + "&arch=aarch64",
+			method:      "GET",
+			node:        armedNode(mac, store.StateArmedDeploy),
+			lease:       activeLease("tok"),
+			wantStatus:  http.StatusOK,
+			wantBody:    "",
 			wantContent: "text/plain",
 		},
 	}
@@ -156,16 +215,16 @@ func TestHandleBootIPXE(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ms := newMockStore()
 			if tt.node != nil {
-				ms.nodes[tuple(tt.node.MAC)] = tt.node
+				ms.nodes[tt.node.MAC] = tt.node
 			}
 			if tt.lease != nil && tt.node != nil {
-				ms.leases[tuple(tt.node.MAC)] = tt.lease
+				ms.leases[tt.node.MAC] = tt.lease
 			}
 
 			req := httptest.NewRequest(tt.method, tt.url, nil)
 			rec := httptest.NewRecorder()
 
-			srv := New(ms, ":0")
+			srv := New(ms, ":0", "")
 			srv.ServeHTTP(rec, req)
 
 			if rec.Code != tt.wantStatus {
@@ -186,19 +245,15 @@ func TestHandleBootIPXE(t *testing.T) {
 }
 
 func TestHandleBootIPXEValidScriptContent(t *testing.T) {
-	// Verify that when armed_capture has a pending lease, the script content
-	// is a valid iPXE boot script.
+	const mac = "aa:bb:cc:dd:ee:ff"
 	ms := newMockStore()
-	ms.nodes[tuple("aa:bb:cc:dd:ee:ff")] = &store.Node{
-		MAC: "aa:bb:cc:dd:ee:ff", TargetDevID: "amd64",
-		State: store.StateArmedCapture, LabID: "test-lab",
-	}
-	ms.leases[tuple("aa:bb:cc:dd:ee:ff")] = &store.Lease{Token: "abc123"}
+	ms.nodes[mac] = armedNode(mac, store.StateArmedCapture)
+	ms.leases[mac] = activeLease("abc123")
 
-	req := httptest.NewRequest("GET", "http://10.0.0.1/boot/ipxe?mac=aa:bb:cc:dd:ee:ff", nil)
+	// serverURL empty: falls back to the request Host header.
+	req := httptest.NewRequest("GET", "http://10.0.0.1/boot/ipxe?mac="+mac+"&arch=amd64", nil)
 	rec := httptest.NewRecorder()
-	srv := New(ms, "10.0.0.1")
-	srv.ServeHTTP(rec, req)
+	New(ms, "10.0.0.1", "").ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
@@ -208,12 +263,28 @@ func TestHandleBootIPXEValidScriptContent(t *testing.T) {
 	for _, want := range []string{
 		"#!ipxe", "kernel", "initrd", "boot",
 		"labmanager.server=10.0.0.1", "labmanager.token=abc123",
-		"labmanager.mac=aa:bb:cc:dd:ee:ff",
-		"/csls/kernels/amd64/vmlinuz", "/csls/initrds/amd64/initrd.img",
+		"labmanager.mac=" + mac, "console=ttyS0",
+		"/boot/kernel/amd64/vmlinuz", "/boot/initrd/amd64/worker.cpio.gz",
 	} {
 		if !strings.Contains(got, want) {
-			t.Errorf("script missing %q: %s", want, got)
+			t.Errorf("script missing %q:\n%s", want, got)
 		}
+	}
+
+	// An explicit serverURL wins over the Host header.
+	req2 := httptest.NewRequest("GET", "http://10.0.0.1/boot/ipxe?mac="+mac+"&arch=amd64", nil)
+	rec2 := httptest.NewRecorder()
+	New(ms, "10.0.0.1", "http://labmanager.internal:8080").ServeHTTP(rec2, req2)
+	if !strings.Contains(rec2.Body.String(), "labmanager.server=http://labmanager.internal:8080") {
+		t.Errorf("serverURL not advertised in script:\n%s", rec2.Body.String())
+	}
+
+	// x86_64 normalizes to amd64 in the script paths.
+	req3 := httptest.NewRequest("GET", "http://10.0.0.1/boot/ipxe?mac="+mac+"&arch=x86_64", nil)
+	rec3 := httptest.NewRecorder()
+	New(ms, "10.0.0.1", "").ServeHTTP(rec3, req3)
+	if !strings.Contains(rec3.Body.String(), "/boot/kernel/amd64/vmlinuz") {
+		t.Errorf("x86_64 not normalized to amd64:\n%s", rec3.Body.String())
 	}
 }
 
@@ -221,7 +292,7 @@ func TestHandleBootIPXEInvalidMethod(t *testing.T) {
 	ms := newMockStore()
 	req := httptest.NewRequest("POST", "/boot/ipxe?mac=aa:bb:cc:dd:ee:ff", nil)
 	rec := httptest.NewRecorder()
-	srv := New(ms, ":0")
+	srv := New(ms, ":0", "")
 	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusMethodNotAllowed {
@@ -233,7 +304,7 @@ func TestHealthHandler(t *testing.T) {
 	ms := newMockStore()
 	req := httptest.NewRequest("GET", "/health", nil)
 	rec := httptest.NewRecorder()
-	srv := New(ms, ":0")
+	srv := New(ms, ":0", "")
 	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
@@ -253,7 +324,7 @@ func TestHealthHandlerInvalidMethod(t *testing.T) {
 	ms := newMockStore()
 	req := httptest.NewRequest("POST", "/health", nil)
 	rec := httptest.NewRecorder()
-	srv := New(ms, ":0")
+	srv := New(ms, ":0", "")
 	srv.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusMethodNotAllowed {
@@ -261,125 +332,44 @@ func TestHealthHandlerInvalidMethod(t *testing.T) {
 	}
 }
 
-func TestAdminHandler(t *testing.T) {
+func TestUnregisteredEndpoints(t *testing.T) {
 	ms := newMockStore()
-	req := httptest.NewRequest("POST", "/admin/prepare", nil)
-	rec := httptest.NewRecorder()
-	srv := New(ms, ":0")
-	srv.ServeHTTP(rec, req)
+	for _, path := range []string{"/nonexistent", "/admin/prepare"} {
+		req := httptest.NewRequest("GET", path, nil)
+		rec := httptest.NewRecorder()
+		New(ms, ":0", "").ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusCreated {
-		t.Errorf("POST /admin/prepare status = %d, want %d", rec.Code, http.StatusCreated)
-	}
-
-	got, _ := io.ReadAll(rec.Body)
-	var resp map[string]string
-	if err := json.Unmarshal(got, &resp); err != nil {
-		t.Fatalf("unmarshal admin response: %v", err)
-	}
-	if resp["message"] != "pending" {
-		t.Errorf("admin message = %q, want %q", resp["message"], "pending")
-	}
-}
-
-func TestAdminHandlerInvalidMethod(t *testing.T) {
-	ms := newMockStore()
-	req := httptest.NewRequest("GET", "/admin/prepare", nil)
-	rec := httptest.NewRecorder()
-	srv := New(ms, ":0")
-	srv.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Errorf("GET /admin/prepare status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
-	}
-}
-
-func TestMissingEndpoints(t *testing.T) {
-	ms := newMockStore()
-	req := httptest.NewRequest("GET", "/nonexistent", nil)
-	rec := httptest.NewRecorder()
-	srv := New(ms, ":0")
-	srv.ServeHTTP(rec, req)
-
-	// Go's default mux returns 404 for unregistered paths.
-	if rec.Code != http.StatusNotFound {
-		t.Errorf("/nonexistent status = %d, want %d", rec.Code, http.StatusNotFound)
+		// Go's default mux returns 404 for unregistered paths.
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s status = %d, want %d", path, rec.Code, http.StatusNotFound)
+		}
 	}
 }
 
 func TestMACNormalization(t *testing.T) {
-	// Test that uppercase MACs are normalized to lowercase.
+	// Uppercase MACs are normalized to lowercase before lookup and boot.
+	const mac = "aa:bb:cc:dd:ee:ff"
 	ms := newMockStore()
-	ms.nodes[tuple("aa:bb:cc:dd:ee:ff")] = &store.Node{
-		MAC: "aa:bb:cc:dd:ee:ff", TargetDevID: "amd64",
-		State: store.StateArmedCapture, LabID: "test-lab",
-	}
-	ms.leases[tuple("aa:bb:cc:dd:ee:ff")] = &store.Lease{Token: "abc123"}
+	ms.nodes[mac] = armedNode(mac, store.StateArmedCapture)
+	ms.leases[mac] = activeLease("abc123")
 
-	// Send uppercase MAC.
-	req := httptest.NewRequest("GET", "/boot/ipxe?mac=AA:BB:CC:DD:EE:FF", nil)
+	req := httptest.NewRequest("GET", "/boot/ipxe?mac=AA:BB:CC:DD:EE:FF&arch=amd64", nil)
 	rec := httptest.NewRecorder()
-	srv := New(ms, "10.0.0.1")
-	srv.ServeHTTP(rec, req)
+	New(ms, "10.0.0.1", "").ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
 	}
 
 	got := rec.Body.String()
-	if !strings.Contains(got, "labmanager.mac=aa:bb:cc:dd:ee:ff") {
+	if !strings.Contains(got, "labmanager.mac="+mac) {
 		t.Errorf("normalized MAC not in script: %s", got)
 	}
 }
 
-func TestLeaseNotFound(t *testing.T) {
-	ms := newMockStore()
-	ms.nodes[tuple("aa:bb:cc:dd:ee:ff")] = &store.Node{
-		MAC: "aa:bb:cc:dd:ee:ff", TargetDevID: "amd64",
-		State: store.StateArmedCapture, LabID: "test-lab",
-	}
-	// No lease for this node.
-
-	req := httptest.NewRequest("GET", "/boot/ipxe?mac=aa:bb:cc:dd:ee:ff", nil)
-	rec := httptest.NewRecorder()
-	srv := New(ms, ":0")
-	srv.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
-	}
-
-	got := rec.Body.String()
-	if got != ipxe.FailClosedBody {
-		t.Errorf("body = %q, want %q", got, ipxe.FailClosedBody)
-	}
-}
-
-func TestLeaseNotFoundForNode(t *testing.T) {
-	ms := newMockStore()
-	ms.nodes[tuple("aa:bb:cc:dd:ee:ff")] = &store.Node{
-		MAC: "aa:bb:cc:dd:ee:ff", TargetDevID: "amd64",
-		State: store.StateArmedCapture, LabID: "test-lab",
-	}
-	// No lease registered — LatestPendingLease will return ErrNotFound.
-
-	req := httptest.NewRequest("GET", "/boot/ipxe?mac=aa:bb:cc:dd:ee:ff", nil)
-	rec := httptest.NewRecorder()
-	srv := New(ms, ":0")
-	srv.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
-	}
-
-	got := rec.Body.String()
-	if got != ipxe.FailClosedBody {
-		t.Errorf("body = %q, want %q", got, ipxe.FailClosedBody)
-	}
-}
-
 func TestStoreLevelLatestPendingLease(t *testing.T) {
-	// Integration test: verify that the store correctly filters expired leases.
+	// Integration test: verify that the store correctly filters consumed
+	// and expired leases.
 	ctx := context.Background()
 	s := testStore(t)
 
@@ -391,7 +381,7 @@ func TestStoreLevelLatestPendingLease(t *testing.T) {
 	}
 
 	mac := "aa:bb:cc:dd:ee:01"
-	_, err = s.RegisterNode(ctx, labID, mac, "lease-node", "amd64", "")
+	_, err = s.RegisterNode(ctx, labID, mac, "lease-node", "ata-disk-serial-1", "")
 	if err != nil {
 		t.Fatalf("RegisterNode: %v", err)
 	}
@@ -442,10 +432,6 @@ func TestStoreLevelLatestPendingLease(t *testing.T) {
 	}
 }
 
-func tuple(mac string) string {
-	return mac
-}
-
 func testStore(t *testing.T) *store.Store {
 	t.Helper()
 	s, err := store.Open(":memory:")
@@ -458,7 +444,7 @@ func testStore(t *testing.T) *store.Store {
 
 func TestReadTimeout(t *testing.T) {
 	ms := newMockStore()
-	srv := New(ms, ":0")
+	srv := New(ms, ":0", "")
 
 	if srv.srv.ReadTimeout != 5*time.Second {
 		t.Errorf("ReadTimeout = %v, want 5s", srv.srv.ReadTimeout)
@@ -471,7 +457,7 @@ func TestServerStartStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	srv := New(ms, ln.Addr().String())
+	srv := New(ms, ln.Addr().String(), "")
 
 	errCh := make(chan error, 1)
 	go func() {
