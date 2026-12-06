@@ -1,0 +1,29 @@
+labmanager — execution journal (append-only)
+=============================================
+
+Format: one block per iteration. Record commit SHA, key design decisions,
+verification output, and any environment deviations.
+
+[Phase 0] 2026-12-06 — scaffold & spec reconciliation (no US yet)
+- Reconciled two PRD drafts + Ralph Loop Spec & Architecture docs into the
+  canonical PRD.json: 12 stories (US-011 TFTP/Docker and US-012 Web UI restored
+  from the spec docs; the JSON drafts were missing them).
+- Renamed Smithers -> labmanager throughout: binaries labmanagerd/labmanagerctl,
+  data paths /var/lib/labmanager/{db,images}, env LABMANAGER_*, worker kernel
+  args labmanager.server/token/mac, module github.com/svyourmom/labmanager.
+- Path scheme decision (source docs disagreed): images live at
+  /var/lib/labmanager/images/labs/<lab_id>/<mac_clean>/rev_<seq>/ (per the
+  Architecture doc); SQLite at /var/lib/labmanager/db/ (local storage only —
+  Invariant 6).
+- Gate split decision: per-story = make vet + make test + shellcheck (when shell
+  files change) + worker check-rootfs (when worker/ changes); milestone =
+  golangci-lint + test-e2e-pxe + docker build at phase boundaries (after
+  US-006, US-010, US-012). Rationale: per-story e2e/docker gates stall or
+  corrupt an autonomous loop when the environment cannot run them.
+- Environment findings (dev container): Alpine 3.25, go 1.27.4,
+  qemu-system-x86_64 11.1.4, partclone 0.3.55, e2fsprogs, dosfstools, zstd,
+  shellcheck, jq installed via scripts/bootstrap.sh. 20 cores / 123 GiB RAM.
+  No docker daemon (milestone docker gate runs elsewhere; deviation recorded).
+  No /dev/loop* and no nbd module — US-009 loopback tests must fall back to a
+  QEMU guest or fixture harness; approach to be recorded when implemented.
+- GitHub: repo svyourmom/labmanager (GPL-3.0), branch main.

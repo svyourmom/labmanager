@@ -1,0 +1,11 @@
+bin/
+dist/
+worker/build/
+*.db
+*.db-wal
+*.db-shm
+*.test
+coverage.out
+*.cpio.gz
+*.img
+*.qcow2

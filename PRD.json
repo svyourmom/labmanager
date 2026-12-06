@@ -1,0 +1,187 @@
+{
+  "project": "labmanager — PXE Lab-State Manager",
+  "description": "Bare-metal per-MAC disk-image lab state manager with fail-closed dynamic iPXE, RAM-resident BusyBox imaging worker, Wake-on-LAN group switching, offline NBD/loopback image patching, and 4 MiB chunked delta synchronization.",
+  "provenance": "Renamed from 'Smithers'; reconciled 2026-12-06 from two PRD drafts plus the Ralph Loop Specification & Architecture Planning docs.",
+  "module": "github.com/svyourmom/labmanager",
+  "invariants": [
+    "No Golden Image: Every node image revision is strictly 1:1 with a registered MAC address under /var/lib/labmanager/images/labs/<lab_id>/<mac_clean>/rev_<seq>/.",
+    "No Default Image: No fallback, generic, or catch-all image exists for unregistered or idle nodes.",
+    "Fail-Closed Unknown-Node Policy: Any unregistered MAC or registered MAC in IDLE or ERROR_HALT state receives exact plain-text '#!ipxe\\nexit' (HTTP 200, Content-Type: text/plain) with zero disk writes.",
+    "Ephemeral RAM-Only Worker Userland: Target nodes never boot into a persistent management OS; they run a RAM-resident kernel + BusyBox initramfs worker, stream blocks over HTTP, report status, and execute 'reboot -f'.",
+    "One-Shot Lease Consumption: Cryptographically random UUID task tokens are invalidated atomically upon first worker check-in (POST /api/v1/tasks/verify) so reboot loops never re-trigger destructive writes.",
+    "Split Storage Locking Safety: SQLite WAL files (labmanager.db, -wal, -shm) MUST reside on fast local storage (/var/lib/labmanager/db/) and NEVER on an NFS/SMB network mount, while /var/lib/labmanager/images/ MAY map to an external NFS/SMB share."
+  ],
+  "verification": {
+    "per_story_gates": [
+      "make vet",
+      "make test",
+      "make shellcheck (only when shell files are modified)",
+      "make -C worker check-rootfs (only when worker/ is modified)"
+    ],
+    "milestone_gates": [
+      "make lint (golangci-lint)",
+      "make test-e2e-pxe (headless QEMU + OVMF)",
+      "make docker (docker build -t labmanagerd:test .)"
+    ],
+    "milestone_points": ["after US-006", "after US-010", "after US-012"],
+    "notes": "Every applicable per-story gate must exit 0 before a story may be marked passes:true. Milestone gates run at phase boundaries, not per story; if the environment cannot run one (e.g. no container runtime), record the deviation in progress.txt instead of faking a pass."
+  },
+  "stories": [
+    {
+      "id": "US-001",
+      "title": "SQLite State Store & Schema Migrations",
+      "priority": 1,
+      "description": "Implement package internal/store with SQLite persistence in WAL mode, foreign key enforcement, schema migrations for labs, nodes, revisions, and leases, and strict MAC address normalization.",
+      "acceptance_criteria": [
+        "Enable PRAGMA foreign_keys = ON and PRAGMA journal_mode = WAL on all database connections.",
+        "Create migrations for labs, nodes, revisions, and leases tables matching the SQLite schema specification (Ralph Loop Spec §3.1).",
+        "Normalize and validate MAC addresses to lowercase colon-separated format (aa:bb:cc:dd:ee:ff) before persistence.",
+        "go test -race ./internal/store/... passes with tests covering CRUD operations, foreign key enforcement, invalid MAC rejection, and concurrent write safety."
+      ],
+      "passes": false
+    },
+    {
+      "id": "US-002",
+      "title": "Fail-Closed Dynamic iPXE Endpoint",
+      "priority": 2,
+      "description": "Implement internal/ipxe template builder and HTTP handler at GET /boot/ipxe enforcing strict fail-closed local boot for unregistered, IDLE, or ERROR_HALT MAC addresses.",
+      "acceptance_criteria": [
+        "Parse mac and arch query parameters on GET /boot/ipxe.",
+        "Return exact plain-text '#!ipxe\\nexit' with HTTP 200 and Content-Type: text/plain whenever MAC is missing, malformed, unregistered, IDLE, or ERROR_HALT.",
+        "Return valid iPXE script loading vmlinuz and worker.cpio.gz with kernel arguments labmanager.server, labmanager.token, labmanager.mac, and console=ttyS0 only when an active ARMED_CAPTURE or ARMED_DEPLOY lease exists.",
+        "HTTP integration tests assert exact byte responses across all node states."
+      ],
+      "passes": false
+    },
+    {
+      "id": "US-003",
+      "title": "One-Shot Lease Verification & State Transition Engine",
+      "priority": 3,
+      "description": "Implement POST /api/v1/tasks/verify and POST /api/v1/tasks/complete with atomic one-shot lease token consumption and deterministic node state transitions.",
+      "acceptance_criteria": [
+        "POST /api/v1/tasks/verify validates token existence, expiration (expires_at > NOW), and state == 'PENDING' in a single SQLite transaction.",
+        "Verify marks lease state = 'CONSUMED' with consumed_at timestamp, transitions node state to 'STREAMING', and returns mode, target_dev_id, and artifact URLs.",
+        "Replayed or expired tokens return HTTP 403 Forbidden.",
+        "POST /api/v1/tasks/complete transitions node to 'IDLE' (and commits revision metadata on capture) when success=true, or 'ERROR_HALT' when success=false."
+      ],
+      "passes": false
+    },
+    {
+      "id": "US-004",
+      "title": "Revision Storage Engine & Manifest Checksums",
+      "priority": 4,
+      "description": "Implement internal/imaging storage manager persisting disk_geometry.sfdisk, compressed partition streams, and SHA-256 manifest.json under /var/lib/labmanager/images/labs/<lab_id>/<mac_clean>/rev_<seq>/.",
+      "acceptance_criteria": [
+        "Persist artifacts deterministically under /var/lib/labmanager/images/labs/<lab_id>/<mac_normalized>/rev_<seq>/ with atomic staging + rename semantics safe on NFS/SMB mounts.",
+        "Stream incoming partition blobs via POST /api/v1/images/stream while computing streaming SHA-256 digests and byte sizes.",
+        "Serve stored revision artifacts via GET /api/v1/images/{lab}/{mac}/{rev}/{file}.",
+        "Abort and clean up partial staging directories if checksum validation fails or stream disconnects prematurely."
+      ],
+      "passes": false
+    },
+    {
+      "id": "US-005",
+      "title": "Ephemeral BusyBox Initramfs Worker (worker/init)",
+      "priority": 5,
+      "description": "Build the RAM-resident BusyBox initramfs entrypoint worker/rootfs/init and build targets in worker/Makefile for unattended capture and deploy pipelines.",
+      "acceptance_criteria": [
+        "worker/rootfs/init parses labmanager.server, labmanager.token, and labmanager.mac from /proc/cmdline and acquires DHCP via udhcpc.",
+        "Worker calls POST /api/v1/tasks/verify and verifies /dev/disk/by-id/<target_dev_id> exists, aborting to /tasks/complete + reboot -f if missing.",
+        "CAPTURE mode dumps partition table via sfdisk -d and streams partitions through partclone.<fstype> | zstd -c to /api/v1/images/stream.",
+        "DEPLOY mode applies disk_geometry.sfdisk, streams zstd -d | partclone.<fstype> -r to target partitions, reports completion, and executes reboot -f.",
+        "shellcheck passes with zero warnings and make -C worker check-rootfs builds worker.cpio.gz cleanly.",
+        "Verification is fixture/QEMU-based in the dev environment (no bare-metal hardware required): mock worker execution against loopback devices or a QEMU guest."
+      ],
+      "passes": false
+    },
+    {
+      "id": "US-006",
+      "title": "labmanagerctl Core CLI Tooling",
+      "priority": 6,
+      "description": "Implement single-binary administrative CLI in cmd/labmanagerctl supporting lab creation, node registration, capture, deploy, rollback, and status inspection.",
+      "acceptance_criteria": [
+        "Implement subcommands: lab create, node register, capture, deploy, rollback, and status.",
+        "Support both human-readable table output and --json structured output.",
+        "Integration tests execute labmanagerctl commands against an ephemeral labmanagerd server and verify exit codes and state mutations."
+      ],
+      "passes": false
+    },
+    {
+      "id": "US-007",
+      "title": "Lab Group Switch & Wake-on-LAN Orchestration",
+      "priority": 7,
+      "description": "Implement POST /api/v1/admin/switch and labmanagerctl switch <lab_id> [--wake] for atomic multi-node lab state switching and Layer 2 Wake-on-LAN magic packet broadcasts.",
+      "acceptance_criteria": [
+        "Atomically expire/cancel any pending leases for member nodes in <lab_id> and arm all nodes to ARMED_DEPLOY targeting each node's latest valid revision.",
+        "When --wake is enabled, broadcast 102-byte UDP Wake-on-LAN magic packets (6x 0xFF + 16x target MAC, preferring wol_mac when configured) to 255.255.255.255:9.",
+        "Unit tests inspect emitted raw WoL frames and verify multi-node transactional lease creation."
+      ],
+      "passes": false
+    },
+    {
+      "id": "US-008",
+      "title": "UEFI NVRAM & Windows Dirty-Bit Guardrails",
+      "priority": 8,
+      "description": "Add pre-capture NTFS dirty-bit detection and post-deploy efibootmgr NVRAM boot entry preservation for dual-boot Windows and Linux lab nodes.",
+      "acceptance_criteria": [
+        "Inspect NTFS partitions with ntfsfix -n prior to capture; abort with a descriptive error if the NTFS dirty/hibernation flag is set.",
+        "During DEPLOY on UEFI systems, run efibootmgr to verify and restore vendor boot entries (Windows Boot Manager, Linux EFI loaders) pointing to the restored ESP UUID.",
+        "Unit and fixture tests verify dirty NTFS rejection and efibootmgr command generation."
+      ],
+      "passes": false
+    },
+    {
+      "id": "US-009",
+      "title": "Offline Image Patching (labmanagerctl inject)",
+      "priority": 9,
+      "description": "Implement server-side Copy-on-Write / loopback image mounting and labmanagerctl inject to patch files into offline node snapshots and seal a new immutable revision.",
+      "acceptance_criteria": [
+        "Implement labmanagerctl inject --lab <lab_id> --mac <mac> --src <local_path> --dest <image_path>.",
+        "Clone latest revision into a staging workspace, mount target partition via loopback or qemu-nbd, copy file with target permissions, and unmount cleanly.",
+        "Recompute SHA-256 artifact checksums, write updated manifest.json, and commit sequential revision rev_<seq+1> in SQLite.",
+        "Functional test injects a file into an ext4 partition image and verifies manifest hash integrity and revision increment.",
+        "Dev-environment note: /dev/loop* and the nbd module may be unavailable; if so, run the functional test inside a QEMU guest or via a fixture-based harness and record the approach in progress.txt."
+      ],
+      "passes": false
+    },
+    {
+      "id": "US-010",
+      "title": "Fixed-Chunk Block Manifests & Delta Sync",
+      "priority": 10,
+      "description": "Implement 4 MiB fixed-chunk SHA-256 block indexing in manifest.json and differential patch transfer using zstd --patch-from.",
+      "acceptance_criteria": [
+        "Compute deterministic 4 MiB chunk SHA-256 hashes during capture and record chunk maps in manifest.json.",
+        "Compare chunk manifests between revisions to compute changed 4 MiB segments and generate zstd --patch-from differential payloads.",
+        "Reconstruct updated partition blobs server-side or client-side without transferring unchanged chunks.",
+        "Benchmark test modifies 5% of a 100 MiB block image, confirms delta transfer size reduction, and verifies byte-for-byte SHA-256 equivalence."
+      ],
+      "passes": false
+    },
+    {
+      "id": "US-011",
+      "title": "Embedded TFTP Server & Single-Container Packaging",
+      "priority": 11,
+      "description": "Implement embedded UDP/69 TFTP server in internal/tftp serving iPXE bootloaders and package labmanagerd into a multi-stage Dockerfile with split local/NFS volume layout.",
+      "acceptance_criteria": [
+        "Embedded TFTP server serves ipxe.efi and undionly.kpxe from embedded assets over UDP/69.",
+        "Multi-stage Dockerfile builds a single labmanagerd image; docker-compose.yml documents split volumes (local /var/lib/labmanager/db, NFS/SMB /var/lib/labmanager/images) and network_mode: host.",
+        "TFTP test harness validates bootloader delivery over UDP/69.",
+        "docker build -t labmanagerd:test . is a milestone gate: it runs on a host with a container runtime; record the deviation in progress.txt when unavailable."
+      ],
+      "passes": false
+    },
+    {
+      "id": "US-012",
+      "title": "Embedded Web UI (go:embed)",
+      "priority": 12,
+      "description": "Build responsive Web UI in web/ bundled into labmanagerd via embed.FS: lab dashboard, one-click switch + WoL, node registration, capture/deploy arming, revision browser, and drag-and-drop inject.",
+      "acceptance_criteria": [
+        "UI assets served directly by labmanagerd via embed.FS with no external frontend runtime.",
+        "Dashboard features: lab topology overview, switch + WoL trigger, node registration form, capture/deploy arming, revision artifact browsing.",
+        "Drag-and-drop file upload wired to the inject pipeline (US-009).",
+        "Headless HTTP tests assert embedded asset routing, REST API communication, and inject upload workflows."
+      ],
+      "passes": false
+    }
+  ]
+}
