@@ -17,6 +17,8 @@ import (
 type nodeStore interface {
 	GetNode(ctx context.Context, mac string) (*store.Node, error)
 	LatestPendingLease(ctx context.Context, mac string) (*store.Lease, error)
+	VerifyLease(ctx context.Context, token string, now time.Time) (*store.Lease, error)
+	CompleteTask(ctx context.Context, token string, success bool, now time.Time, sha256Manifest string) error
 }
 
 // Server is the HTTP API server.
@@ -49,6 +51,8 @@ func New(st nodeStore, addr, serverURL string) *Server {
 func (s *Server) registerRoutes() {
 	s.httpr.HandleFunc("/health", s.HealthHandler)
 	s.httpr.HandleFunc("/boot/ipxe", s.handleBootIPXE)
+	s.httpr.HandleFunc("/api/v1/tasks/verify", s.VerifyHandler)
+	s.httpr.HandleFunc("/api/v1/tasks/complete", s.CompleteHandler)
 }
 
 // ServeHTTP implements http.Handler.
@@ -175,4 +179,116 @@ func (s *Server) writeFailClosed(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/plain")
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprint(w, ipxe.FailClosedBody)
+}
+
+// verifyRequest is the JSON body for POST /api/v1/tasks/verify.
+type verifyRequest struct {
+	Token string `json:"token"`
+}
+
+// verifyResponse is the JSON body returned by POST /api/v1/tasks/verify.
+type verifyResponse struct {
+	Mode        string            `json:"mode"`
+	TargetDevID string            `json:"target_dev_id"`
+	Artifacts   map[string]string `json:"artifacts"`
+}
+
+// VerifyHandler handles POST /api/v1/tasks/verify. It atomically verifies a
+// lease token, consumes the one-shot lease, and transitions the node to
+// STREAMING. It returns 200 with the task metadata on success, or 403 on
+// any API-level failure (unknown, replayed, expired, or consumed token).
+func (s *Server) VerifyHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req verifyRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		return
+	}
+	if req.Token == "" {
+		http.Error(w, "missing token", http.StatusBadRequest)
+		return
+	}
+
+	lease, err := s.store.VerifyLease(r.Context(), req.Token, time.Now().UTC())
+	if err != nil {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	// Look up the node to get TargetDevID.
+	node, err := s.store.GetNode(r.Context(), lease.NodeMAC)
+	if err != nil {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	resp := verifyResponse{
+		Mode:        lease.Mode,
+		TargetDevID: node.TargetDevID,
+	}
+
+	// For DEPLOY mode, populate artifacts from the revision.
+	if lease.Mode == store.ModeDeploy && lease.RevisionID != "" {
+		resp.Artifacts = map[string]string{
+			"kernel": "vmlinuz",
+			"initrd": "worker.cpio.gz",
+		}
+	} else {
+		resp.Artifacts = map[string]string{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
+// completeRequest is the JSON body for POST /api/v1/tasks/complete.
+type completeRequest struct {
+	Token          string `json:"token"`
+	Success        *bool  `json:"success"`
+	SHA256Manifest string `json:"sha256_manifest,omitempty"`
+}
+
+// CompleteHandler handles POST /api/v1/tasks/complete. It records task
+// completion: success=true → lease COMPLETED, node IDLE;
+// success=false → lease FAILED, node ERROR_HALT. For successful CAPTURE
+// tasks, it also creates a revision commit (sha256Manifest required).
+// Returns 403 on API-level failures (unknown or consumed token).
+func (s *Server) CompleteHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req completeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		return
+	}
+	if req.Token == "" {
+		http.Error(w, "missing token", http.StatusBadRequest)
+		return
+	}
+	if req.Success == nil {
+		http.Error(w, "missing success flag", http.StatusBadRequest)
+		return
+	}
+
+	if *req.Success && req.SHA256Manifest == "" {
+		http.Error(w, "sha256_manifest required for success", http.StatusBadRequest)
+		return
+	}
+
+	now := time.Now().UTC()
+	err := s.store.CompleteTask(r.Context(), req.Token, *req.Success, now, req.SHA256Manifest)
+	if err != nil {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
