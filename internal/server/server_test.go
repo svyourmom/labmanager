@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/svyourmom/labmanager/internal/imaging"
 	"github.com/svyourmom/labmanager/internal/ipxe"
 	"github.com/svyourmom/labmanager/internal/store"
 )
@@ -77,22 +76,55 @@ func (m *mockStore) VerifyLease(_ context.Context, token string, _ time.Time) (*
 	return l, n, nil
 }
 
-func (m *mockStore) CompleteTask(_ context.Context, token string, success bool, _ time.Time, _ string, _ *imaging.Store) (string, error) {
+func (m *mockStore) GetLease(_ context.Context, token string) (*store.Lease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l, ok := m.leases[token]; ok {
+		return l, nil
+	}
+	// The mock keys some entries by MAC (LatestPendingLease); scan as a
+	// fallback so token lookups still find them.
+	for _, l := range m.leases {
+		if l.Token == token {
+			return l, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: %s", store.ErrNotFound, token)
+}
+
+func (m *mockStore) GetRevision(_ context.Context, id string) (*store.Revision, error) {
+	// The mock does not track revisions.
+	return nil, fmt.Errorf("%w: %s", store.ErrNotFound, id)
+}
+
+func (m *mockStore) SetRevisionManifest(_ context.Context, _, _ string) error {
+	// The mock does not track revisions.
+	return nil
+}
+
+func (m *mockStore) CompleteTask(_ context.Context, token string, success bool, _ time.Time) (*store.CompleteResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	l, ok := m.leases[token]
 	if !ok {
-		return "", fmt.Errorf("%w: %s", store.ErrNotFound, token)
+		return nil, fmt.Errorf("%w: %s", store.ErrNotFound, token)
 	}
 	if l.State != store.LeaseConsumed {
-		return "", fmt.Errorf("%w: %s is %s", store.ErrNotFound, token, l.State)
+		return nil, fmt.Errorf("%w: %s is %s", store.ErrNotFound, token, l.State)
 	}
+	res := &store.CompleteResult{LabID: l.LabID, NodeMAC: l.NodeMAC}
 	if success {
 		l.State = store.LeaseCompleted
-		return store.StateIdle, nil
+		res.NodeState = store.StateIdle
+		if l.Mode == store.ModeCapture {
+			res.RevisionID = "mock-rev-uuid"
+			res.Seq = 1
+		}
+		return res, nil
 	}
 	l.State = store.LeaseFailed
-	return store.StateErrorHalt, nil
+	res.NodeState = store.StateErrorHalt
+	return res, nil
 }
 
 // activeLease returns a PENDING lease that has not expired.
@@ -786,10 +818,10 @@ func TestCompleteHandlerRejections(t *testing.T) {
 
 	t.Run("unknown token", func(t *testing.T) {
 		s := testStore(t)
-		// Regression: a mode-agnostic "manifest required" 400 check used
-		// to fire before token validation, masking unknown tokens with
-		// the wrong status. Token validation comes first; the manifest is
-		// optional in US-003.
+		// Regression: token validation comes first; unknown tokens get the
+		// generic 403 regardless of body shape. The second body also guards
+		// that a stale client-supplied sha256_manifest field (dropped in
+		// US-004; the manifest is server-computed) is simply ignored.
 		for _, body := range []string{
 			`{"token":"nope","success":true}`,
 			`{"token":"nope","success":true,"sha256_manifest":"sha256:x"}`,
@@ -861,9 +893,8 @@ func TestCompleteHandlerSuccess(t *testing.T) {
 		return n
 	}
 
-	t.Run("deploy success without manifest", func(t *testing.T) {
-		// Regression guard: the manifest is optional for DEPLOY (and for
-		// captures in US-003); a blanket 400 used to reject this.
+	t.Run("deploy success commits no revision", func(t *testing.T) {
+		// DEPLOY tasks pull artifacts; they never commit a revision.
 		s := testStore(t)
 		l := verified(t, s, store.ModeDeploy)
 
@@ -879,14 +910,21 @@ func TestCompleteHandlerSuccess(t *testing.T) {
 		if err != nil || n.State != store.StateIdle {
 			t.Errorf("node = %+v (err %v), want IDLE", n, err)
 		}
+		if n := countRevisions(t, s); n != 0 {
+			t.Errorf("revisions = %d, want 0 (DEPLOY captures nothing)", n)
+		}
 	})
 
-	t.Run("capture success with manifest commits revision", func(t *testing.T) {
+	t.Run("capture success commits revision without imaging store", func(t *testing.T) {
+		// US-004: the manifest is server-computed at promotion time, so
+		// every successful CAPTURE commits revision metadata. Without an
+		// imaging store there is no staging to promote, but the row still
+		// lands (the promotion itself is covered in imaging_test.go).
 		s := testStore(t)
 		l := verified(t, s, store.ModeCapture)
 
 		rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/complete",
-			`{"token":"`+l.Token+`","success":true,"sha256_manifest":"sha256:abc123"}`)
+			`{"token":"`+l.Token+`","success":true}`)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 		}
@@ -899,20 +937,6 @@ func TestCompleteHandlerSuccess(t *testing.T) {
 		gl, err := s.GetLease(context.Background(), l.Token)
 		if err != nil || gl.State != store.LeaseCompleted {
 			t.Errorf("lease = %+v (err %v), want COMPLETED", gl, err)
-		}
-	})
-
-	t.Run("capture success without manifest", func(t *testing.T) {
-		s := testStore(t)
-		l := verified(t, s, store.ModeCapture)
-
-		rec := postJSON(t, New(s, nil, ":0", ""), "/api/v1/tasks/complete",
-			`{"token":"`+l.Token+`","success":true}`)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
-		}
-		if n := countRevisions(t, s); n != 0 {
-			t.Errorf("revisions = %d, want 0 (no manifest provided)", n)
 		}
 	})
 

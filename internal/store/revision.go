@@ -101,3 +101,19 @@ func (s *Store) ListRevisions(ctx context.Context, rawMAC string) ([]*Revision, 
 	}
 	return revs, rows.Err()
 }
+
+// SetRevisionManifest records the SHA-256 digest of a revision's
+// manifest.json on the revision row. US-004: the digest is server-computed
+// at staging-promotion time, after the revision row is committed, so this
+// is a separate update. Returns ErrNotFound for an unknown revision id.
+func (s *Store) SetRevisionManifest(ctx context.Context, revisionID, sha256 string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE revisions SET sha256_manifest = ? WHERE id = ?`, sha256, revisionID)
+	if err != nil {
+		return fmt.Errorf("store: set revision manifest: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("%w: revision %s", ErrNotFound, revisionID)
+	}
+	return nil
+}

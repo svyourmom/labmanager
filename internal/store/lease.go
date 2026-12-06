@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/svyourmom/labmanager/internal/imaging"
 )
 
 // nullableRevisionID maps the empty string to SQL NULL (FK semantics:
@@ -273,28 +271,43 @@ func (s *Store) VerifyLease(ctx context.Context, token string, now time.Time) (*
 	return l, n, nil
 }
 
+// CompleteResult is the outcome of CompleteTask.
+type CompleteResult struct {
+	// NodeState is the node state after the transition (IDLE on success,
+	// ERROR_HALT on failure).
+	NodeState string
+	// LabID and NodeMAC identify the lease's target (needed by the HTTP
+	// layer to drive staging promotion without re-querying).
+	LabID   string
+	NodeMAC string
+	// RevisionID and Seq describe the revision row committed for a
+	// successful CAPTURE task; both are zero/empty otherwise.
+	RevisionID string
+	Seq        int
+}
+
 // CompleteTask records the outcome of a verified task in a single
 // transaction. Only CONSUMED leases (i.e. leases that passed
 // VerifyLease) can be completed:
 //
-//   - success=true: lease -> COMPLETED, node -> IDLE. When the lease mode
-//     is CAPTURE and sha256Manifest is non-empty, a revision row is
-//     committed in the same transaction (the manifest is optional here;
-//     US-004 makes it mandatory for captures).
+//   - success=true: lease -> COMPLETED, node -> IDLE. A successful CAPTURE
+//     always commits a revision row in the same transaction (US-004: the
+//     manifest is server-computed at staging-promotion time, so the row's
+//     sha256_manifest starts empty and is filled via SetRevisionManifest).
 //   - success=false: lease -> FAILED, node -> ERROR_HALT.
 //
-// It returns the resulting node state. Unknown tokens, leases that were
-// never verified, and double completions return errors wrapping
-// ErrNotFound; the lease UPDATE is conditioned on state = 'CONSUMED', so
-// concurrent completers cannot both win.
+// It returns the resulting node state plus revision metadata. Unknown
+// tokens, leases that were never verified, and double completions return
+// errors wrapping ErrNotFound; the lease UPDATE is conditioned on state =
+// 'CONSUMED', so concurrent completers cannot both win.
 //
-// imgStore, when non-nil, is used to promote staged partition blobs into
-// a revision directory on successful CAPTURE completions. It is called
-// after the DB commit so that the revision row is guaranteed to exist.
-func (s *Store) CompleteTask(ctx context.Context, token string, success bool, now time.Time, sha256Manifest string, imgStore *imaging.Store) (string, error) {
+// Staging promotion is deliberately NOT performed here: the store stays
+// free of any imaging dependency, and the HTTP layer orchestrates
+// promote-after-commit using the returned RevisionID/Seq.
+func (s *Store) CompleteTask(ctx context.Context, token string, success bool, now time.Time) (*CompleteResult, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", fmt.Errorf("store: begin complete tx: %w", err)
+		return nil, fmt.Errorf("store: begin complete tx: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback after commit is a no-op
 
@@ -305,15 +318,15 @@ func (s *Store) CompleteTask(ctx context.Context, token string, success bool, no
 		 FROM leases WHERE token = ?`, token).
 		Scan(&l.Token, &l.NodeMAC, &l.LabID, &l.RevisionID, &l.Mode, &l.State, &l.ConsumedAt, &l.ExpiresAt, &l.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", fmt.Errorf("%w: lease %s", ErrNotFound, token)
+		return nil, fmt.Errorf("%w: lease %s", ErrNotFound, token)
 	}
 	if err != nil {
-		return "", fmt.Errorf("store: load lease: %w", err)
+		return nil, fmt.Errorf("store: load lease: %w", err)
 	}
 
 	// Only CONSUMED leases can be completed.
 	if l.State != LeaseConsumed {
-		return "", fmt.Errorf("%w: lease %s is %s, not CONSUMED", ErrNotFound, token, l.State)
+		return nil, fmt.Errorf("%w: lease %s is %s, not CONSUMED", ErrNotFound, token, l.State)
 	}
 
 	var leaseState, nodeState string
@@ -330,10 +343,10 @@ func (s *Store) CompleteTask(ctx context.Context, token string, success bool, no
 	res, err := tx.ExecContext(ctx,
 		`UPDATE leases SET state = ? WHERE token = ? AND state = ?`, leaseState, token, LeaseConsumed)
 	if err != nil {
-		return "", fmt.Errorf("store: set lease state: %w", err)
+		return nil, fmt.Errorf("store: set lease state: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return "", fmt.Errorf("%w: lease %s was completed concurrently", ErrNotFound, token)
+		return nil, fmt.Errorf("%w: lease %s was completed concurrently", ErrNotFound, token)
 	}
 
 	// Update node state.
@@ -341,40 +354,29 @@ func (s *Store) CompleteTask(ctx context.Context, token string, success bool, no
 		`UPDATE nodes SET state = ?, updated_at = ? WHERE mac = ?`,
 		nodeState, now.UTC(), l.NodeMAC)
 	if err != nil {
-		return "", fmt.Errorf("store: update node state: %w", err)
+		return nil, fmt.Errorf("store: update node state: %w", err)
 	}
 
-	// For successful CAPTURE leases carrying a manifest, commit the
-	// revision metadata in the same transaction.
-	var revID string
-	var seq int
-	if success && l.Mode == ModeCapture && sha256Manifest != "" {
+	out := &CompleteResult{NodeState: nodeState, LabID: l.LabID, NodeMAC: l.NodeMAC}
+
+	// A successful CAPTURE always commits revision metadata in the same
+	// transaction; the HTTP layer promotes the staged blobs afterwards.
+	if success && l.Mode == ModeCapture {
 		rev := &Revision{
-			LabID:          l.LabID,
-			NodeMAC:        l.NodeMAC,
-			SHA256Manifest: sha256Manifest,
+			LabID:   l.LabID,
+			NodeMAC: l.NodeMAC,
 		}
 		if err := s.createRevisionTx(ctx, tx, rev); err != nil {
-			return "", fmt.Errorf("store: create revision: %w", err)
+			return nil, fmt.Errorf("store: create revision: %w", err)
 		}
-		revID = rev.ID
-		seq = rev.Seq
+		out.RevisionID = rev.ID
+		out.Seq = rev.Seq
 	}
 
 	if err := tx.Commit(); err != nil {
-		return "", fmt.Errorf("store: commit complete: %w", err)
+		return nil, fmt.Errorf("store: commit complete: %w", err)
 	}
-
-	// Promote staged partition blobs into the revision directory after
-	// the DB commit is confirmed. imgStore is nil when imaging is not
-	// yet enabled.
-	if success && l.Mode == ModeCapture && imgStore != nil && revID != "" {
-		if _, err := imgStore.CompleteTask(token, l.LabID, l.NodeMAC, seq, sha256Manifest); err != nil {
-			return "", fmt.Errorf("imaging complete task: %w", err)
-		}
-	}
-
-	return nodeState, nil
+	return out, nil
 }
 
 // createRevisionTx creates a revision inside the given transaction. Seq is
@@ -391,6 +393,7 @@ func (s *Store) createRevisionTx(ctx context.Context, tx *sql.Tx, rev *Revision)
 		return err
 	}
 	rev.ID = id
+	rev.Seq = seq
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO revisions (id, lab_id, node_mac, seq, sha256_manifest)
 		 VALUES (?, ?, ?, ?, ?)`,

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -18,8 +19,11 @@ import (
 type nodeStore interface {
 	GetNode(ctx context.Context, mac string) (*store.Node, error)
 	LatestPendingLease(ctx context.Context, mac string) (*store.Lease, error)
+	GetLease(ctx context.Context, token string) (*store.Lease, error)
+	GetRevision(ctx context.Context, id string) (*store.Revision, error)
+	SetRevisionManifest(ctx context.Context, revisionID, sha256 string) error
 	VerifyLease(ctx context.Context, token string, now time.Time) (*store.Lease, *store.Node, error)
-	CompleteTask(ctx context.Context, token string, success bool, now time.Time, sha256Manifest string, imgStore *imaging.Store) (string, error)
+	CompleteTask(ctx context.Context, token string, success bool, now time.Time) (*store.CompleteResult, error)
 }
 
 // Server is the HTTP API server.
@@ -34,14 +38,17 @@ type Server struct {
 // New creates a new Server backed by the given store. serverURL is the base
 // URL advertised to PXE clients via the labmanager.server kernel argument
 // (e.g. "http://10.0.0.1:8080"); when empty, the request's Host header is
-// used instead. imagingStore is the imaging store for serving partition
-// artifacts; it may be nil when imaging is not yet enabled.
+// used instead. imagingStore is the imaging store for streaming and serving
+// partition artifacts; it may be nil when imaging is not yet enabled.
 func New(st nodeStore, img *imaging.Store, addr, serverURL string) *Server {
 	srv := &Server{
 		httpr: http.NewServeMux(),
 		srv: &http.Server{
-			Addr:        addr,
-			ReadTimeout: 5 * time.Second,
+			Addr: addr,
+			// No ReadTimeout: CAPTURE uploads stream multi-GB partition
+			// blobs and must not be killed by a request-read deadline
+			// (the lab network is trusted; US-004). WriteTimeout is
+			// deliberately unset for the same reason on artifact serves.
 		},
 		store:        st,
 		imagingStore: img,
@@ -57,31 +64,59 @@ func (s *Server) registerRoutes() {
 	s.httpr.HandleFunc("/boot/ipxe", s.handleBootIPXE)
 	s.httpr.HandleFunc("/api/v1/tasks/verify", s.VerifyHandler)
 	s.httpr.HandleFunc("/api/v1/tasks/complete", s.CompleteHandler)
-	// Imaging store endpoints (served when an imaging store is configured).
+	// Imaging endpoints (served when an imaging store is configured).
 	if s.imagingStore != nil {
 		streamH := &imaging.StreamHandler{
 			Store:         s.imagingStore,
-			ValidateToken: s.verifyToken,
+			ValidateToken: s.validateCaptureToken,
 		}
 		s.httpr.HandleFunc("/api/v1/images/stream", streamH.ServeHTTP)
+
 		artifactH := &imaging.ArtifactHandler{
-			Store: s.imagingStore,
+			Store:           s.imagingStore,
+			ResolveRevision: s.resolveRevision,
 		}
-		s.httpr.HandleFunc("/api/v1/images/artifact", artifactH.ServeHTTP)
+		// {rev} is the revision UUID; the pattern's wildcard segments
+		// never span "/", so file stays a single path component.
+		s.httpr.HandleFunc("/api/v1/images/{lab}/{mac}/{rev}/{file}", artifactH.ServeHTTP)
 	}
 }
 
 // ServeHTTP implements http.Handler.
-func (s *Server) verifyToken(token string) (labID, nodeMAC string, err error) {
-	lease, node, verr := s.store.VerifyLease(context.Background(), token, time.Now().UTC())
-	if verr != nil {
-		return "", "", verr
-	}
-	return lease.LabID, node.MAC, nil
-}
-
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.httpr.ServeHTTP(w, r)
+}
+
+// validateCaptureToken authenticates a streaming request: the token must
+// belong to a lease that is already CONSUMED (verified via
+// /api/v1/tasks/verify) and in CAPTURE mode, and must not be expired.
+// The returned lab/MAC identify the lease's target for logging; staging is
+// keyed by token alone.
+func (s *Server) validateCaptureToken(token string) (string, string, error) {
+	lease, err := s.store.GetLease(context.Background(), token)
+	if err != nil {
+		return "", "", err
+	}
+	if lease.State != store.LeaseConsumed {
+		return "", "", fmt.Errorf("server: lease %s is %s, not CONSUMED", token, lease.State)
+	}
+	if lease.Mode != store.ModeCapture {
+		return "", "", fmt.Errorf("server: lease %s mode %s, want CAPTURE", token, lease.Mode)
+	}
+	if time.Now().After(lease.ExpiresAt) {
+		return "", "", fmt.Errorf("server: lease %s expired", token)
+	}
+	return lease.LabID, lease.NodeMAC, nil
+}
+
+// resolveRevision maps a revision UUID to its canonical store location
+// for the artifact API.
+func (s *Server) resolveRevision(ctx context.Context, revisionID string) (string, string, int, error) {
+	rev, err := s.store.GetRevision(ctx, revisionID)
+	if err != nil {
+		return "", "", 0, err
+	}
+	return rev.LabID, rev.NodeMAC, rev.Seq, nil
 }
 
 // Start begins listening on the configured address.
@@ -272,19 +307,40 @@ func (s *Server) VerifyHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // completeRequest is the JSON body for POST /api/v1/tasks/complete.
+//
+// There is no client-supplied manifest field: for CAPTURE tasks the
+// manifest is server-computed from the staged blobs (their streaming
+// digests are recorded at stream time and re-verified at promotion).
 type completeRequest struct {
-	Token          string `json:"token"`
-	Success        *bool  `json:"success"`
-	SHA256Manifest string `json:"sha256_manifest,omitempty"`
+	Token   string `json:"token"`
+	Success *bool  `json:"success"`
 }
 
 // CompleteHandler handles POST /api/v1/tasks/complete. It records the
-// outcome of a verified task: success=true → lease COMPLETED, node IDLE
-// (plus a revision commit for CAPTURE tasks that carry a sha256_manifest);
-// success=false → lease FAILED, node ERROR_HALT. The manifest is optional
-// in US-003 (US-004 will require it for captures). Returns 200 JSON with
-// the resulting node state, or 403 for unknown, unverified (not CONSUMED),
-// or already-completed tokens.
+// outcome of a verified task: success=true → lease COMPLETED, node IDLE;
+// success=false → lease FAILED, node ERROR_HALT.
+//
+// For a successful CAPTURE with an imaging store configured, the handler
+// additionally orchestrates US-004 staging promotion:
+//
+//  1. Pre-flight: the token's staging area must hold at least one recorded
+//     partition; otherwise the request is rejected with 400 and NOTHING is
+//     mutated (a capture of nothing is not a capture).
+//  2. store.CompleteTask commits lease/node/revision in one transaction
+//     and returns the new revision's id and seq.
+//  3. imaging.Store.Promote renames the staged blobs into
+//     rev_<seq>/ and writes manifest.json last. On failure the response
+//     is 500 and staging is preserved for forensics (the DB commit cannot
+//     be rolled back, so the pre-flight keeps this window tiny).
+//  4. The manifest digest is recorded on the revision row (best effort;
+//     the on-disk manifest is the source of truth).
+//
+// A failed CAPTURE best-effort purges the token's staging area. When no
+// imaging store is configured (tests), the capture simply records the
+// revision metadata row without promotion.
+//
+// Returns 200 JSON with the resulting node state, or 403 for unknown,
+// unverified (not CONSUMED), or already-completed tokens.
 func (s *Server) CompleteHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -305,14 +361,53 @@ func (s *Server) CompleteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nodeState, err := s.store.CompleteTask(r.Context(), req.Token, *req.Success, time.Now().UTC(), req.SHA256Manifest, s.imagingStore)
+	// Pre-flight for successful captures: require staged partitions
+	// before anything is committed.
+	if *req.Success && s.imagingStore != nil {
+		lease, err := s.store.GetLease(r.Context(), req.Token)
+		if err != nil {
+			writeJSONError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if lease.Mode == store.ModeCapture {
+			files, err := s.imagingStore.Files(req.Token)
+			if err != nil || len(files) == 0 {
+				writeJSONError(w, http.StatusBadRequest, "no staged partitions")
+				return
+			}
+		}
+	}
+
+	res, err := s.store.CompleteTask(r.Context(), req.Token, *req.Success, time.Now().UTC())
 	if err != nil {
 		writeJSONError(w, http.StatusForbidden, "forbidden")
 		return
 	}
 
+	if *req.Success && res.RevisionID != "" && s.imagingStore != nil {
+		promo, perr := s.imagingStore.Promote(req.Token, res.RevisionID, res.LabID, res.NodeMAC, res.Seq)
+		if perr != nil {
+			log.Printf("labmanagerd: promote revision %s (token %s): %v", res.RevisionID, req.Token, perr)
+			writeJSONError(w, http.StatusInternalServerError, "imaging promotion failed")
+			return
+		}
+		// Best effort: the promoted files and manifest.json are already
+		// on disk; a failed metadata update is logged, not fatal.
+		if uerr := s.store.SetRevisionManifest(r.Context(), res.RevisionID, promo.ManifestSHA256); uerr != nil {
+			log.Printf("labmanagerd: record manifest digest for revision %s: %v", res.RevisionID, uerr)
+		}
+	}
+
+	if !*req.Success && s.imagingStore != nil {
+		// The task failed: drop any staged blobs (no-op for DEPLOY,
+		// which never stages).
+		if perr := s.imagingStore.PurgeStaging(req.Token); perr != nil {
+			log.Printf("labmanagerd: purge staging for failed task %s: %v", req.Token, perr)
+		}
+	}
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"status": "ok", "node_state": nodeState})
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok", "node_state": res.NodeState})
 }
 
 // writeJSONError writes a small JSON error body with the given status.

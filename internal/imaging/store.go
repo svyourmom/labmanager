@@ -1,7 +1,22 @@
 // Package imaging provides the file-system-based revision storage engine
-// for labmanager. Partition blobs are written to an atomic staging directory
-// first, then promoted into a revision path when all files are received and
-// a manifest is committed.
+// for labmanager. Partition blobs arrive through the streaming HTTP API and
+// land in a per-task staging directory first; they are promoted into the
+// immutable revision tree only when the task completes successfully.
+//
+// On-disk layout under the store root:
+//
+//	<root>/staging/<token>/            in-flight CAPTURE blobs (one dir per lease token)
+//	<root>/staging/<token>/.files.json per-task file index (name, sha256, size)
+//	<root>/labs/<lab_id>/<mac_clean>/rev_<seq>/
+//	                                  promoted, immutable revision directories
+//
+// mac_clean is the node MAC in lowercase, colon-free form (e.g.
+// "de:ad:be:ef:00:01" -> "deadbeef0001").
+//
+// Promotion is rename-only: staging and the revision tree live under the
+// same root, so every os.Rename is atomic within one filesystem. A revision
+// is complete exactly when its manifest.json is present; the manifest is
+// renamed into place last.
 package imaging
 
 import (
@@ -9,22 +24,30 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"hash"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
-	"time"
 )
 
-// ManifestFile is the name of the manifest JSON file on disk.
-const ManifestFile = "manifest.json"
+const (
+	// ManifestFile is the name of the manifest JSON file inside a revision
+	// directory. Its presence marks a revision as fully promoted.
+	ManifestFile = "manifest.json"
+
+	// metaFile is the hidden per-task index inside a staging directory.
+	// It records one FileInfo entry per successfully streamed partition.
+	metaFile = ".files.json"
+
+	// maxNameLen bounds path components derived from client input.
+	maxNameLen = 255
+)
 
 // Manifest records the files and their SHA-256 digests for a single
-// revision on the imaging store. It is written atomically at promotion
-// time.
+// revision on the imaging store. It is written atomically (as the final
+// rename) at promotion time. It never contains the lease token: the file
+// is served unauthenticated to LAN clients.
 type Manifest struct {
 	RevisionID string     `json:"revision_id"`
 	NodeMAC    string     `json:"node_mac"`
@@ -39,320 +62,365 @@ type FileInfo struct {
 	Size   int64  `json:"size"`
 }
 
-// Writer is the interface for pushing a partition blob into an active
-// staging directory during a CAPTURE task.
-type Writer interface {
-	// OpenStaging creates (if needed) and returns a Writer for a file
-	// inside the staging area identified by token. The caller writes the
-	// partition blob and then calls Close.
-	OpenStaging(token, fileName string) (FileWriter, error)
+// PromotionResult is returned by Promote on success.
+type PromotionResult struct {
+	Manifest *Manifest
+	// ManifestSHA256 is the hex SHA-256 digest of the exact manifest.json
+	// bytes written to disk. Callers record it on the revision row.
+	ManifestSHA256 string
 }
 
-// FileWriter is the write-end of a staging file. The caller writes the
-// partition bytes and then calls Close to finalise the file.
-type FileWriter interface {
-	io.Writer
-	// Hash returns the running SHA-256 digest accumulated during writes.
-	Hash() hash.Hash
-	// FilePath returns the absolute path on disk of the staging file.
-	FilePath() string
-	Close() error
-}
-
-// Store is the file-system imaging store. It manages two top-level
-// directories under a root path:
-//
-//	<root>/staging/<token>/  — atomic write buffer (one per active task)
-//	<root>/labs/<lab>/<mac_clean>/rev_<seq>/  — promotion target
-//
-// mac_clean is the colon-free representation of the node's MAC address.
+// Store is the file-system imaging store. It is safe for concurrent use.
 type Store struct {
 	root string
-	mu   sync.Mutex // protects all filesystem mutations
+	mu   sync.Mutex // serializes staging-directory mutations
 }
 
-// New creates a new imaging Store rooted at root. It initialises the
-// staging and labs directories if they do not exist and returns a valid
-// store. The root must be on local storage.
+// New creates a new imaging Store rooted at root, initializing the staging
+// and labs directories if needed. root must be on local storage (project
+// invariant 6 applies to the database; keeping images local as well avoids
+// cross-filesystem renames during promotion).
 func New(root string) (*Store, error) {
-	s := &Store{
-		root: root,
+	if strings.TrimSpace(root) == "" {
+		return nil, fmt.Errorf("imaging: empty root")
 	}
-	if err := os.MkdirAll(filepath.Join(root, "staging"), 0755); err != nil {
-		return nil, fmt.Errorf("imaging: create staging dir: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Join(root, "labs"), 0755); err != nil {
-		return nil, fmt.Errorf("imaging: create labs dir: %w", err)
+	s := &Store{root: root}
+	for _, dir := range []string{filepath.Join(root, "staging"), filepath.Join(root, "labs")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("imaging: create %s: %w", dir, err)
+		}
 	}
 	return s, nil
+}
+
+// Root returns the store root directory.
+func (s *Store) Root() string { return s.root }
+
+// CleanMAC converts a MAC address in any common format (colon, hyphen, dot
+// or space separated, or bare hex) to the colon-free lowercase form used in
+// filesystem paths. It requires exactly 12 hex digits, mirroring the store
+// package's normalization rule: anything else is rejected, never coerced.
+func CleanMAC(raw string) (string, error) {
+	var b strings.Builder
+	b.Grow(12)
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch {
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'f':
+			b.WriteRune(r)
+		case r == ':', r == '-', r == '.', r == ' ':
+			// separator: ignored
+		default:
+			return "", fmt.Errorf("imaging: invalid MAC %q", raw)
+		}
+	}
+	hexDigits := b.String()
+	if len(hexDigits) != 12 {
+		return "", fmt.Errorf("imaging: invalid MAC %q: got %d hex digits, want 12", raw, len(hexDigits))
+	}
+	return hexDigits, nil
+}
+
+// validToken reports whether tok is safe to use as a staging directory
+// name. Lease tokens are UUIDs; this is defense in depth for the header
+// supplied value (the store lookup already rejects unknown tokens).
+func validToken(tok string) bool {
+	if tok == "" || len(tok) > maxNameLen {
+		return false
+	}
+	for _, r := range tok {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validName reports whether name is safe as a staging/revision file name:
+// a single path component, not hidden, not reserved. The reserved set
+// protects the revision index (manifest.json) and the staging meta file
+// from being overwritten by a staged partition blob.
+func validName(name string) bool {
+	if name == "" || len(name) > maxNameLen {
+		return false
+	}
+	if name[0] == '.' { // blocks "." , ".." and the hidden meta file
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return false
+	}
+	switch name {
+	case ManifestFile, "files.json":
+		return false
+	}
+	return true
+}
+
+// serveName validates a file name requested through the artifact API. It
+// blocks traversal and hidden files but deliberately allows manifest.json:
+// the revision index must be servable even though staging may never write
+// a blob under that name.
+func serveName(name string) bool {
+	if name == "" || len(name) > maxNameLen {
+		return false
+	}
+	if name[0] == '.' || name == "." || name == ".." {
+		return false
+	}
+	return !strings.ContainsAny(name, `/\`) && !strings.ContainsRune(name, 0)
+}
+
+// validComponent reports whether s is safe as a lab id or revision path
+// component sourced from the database.
+func validComponent(s string) bool {
+	if s == "" || len(s) > maxNameLen || s == "." || s == ".." {
+		return false
+	}
+	return !strings.ContainsAny(s, `/\`) && !strings.ContainsRune(s, 0)
 }
 
 func (s *Store) stagingDir(token string) string {
 	return filepath.Join(s.root, "staging", token)
 }
 
-func (s *Store) servingDir(token string) string {
-	return filepath.Join(s.stagingDir(token), "files")
+func (s *Store) metaPath(token string) string {
+	return filepath.Join(s.stagingDir(token), metaFile)
 }
 
-func (s *Store) stagingFile(token, fileName string) string {
-	return filepath.Join(s.servingDir(token), fileName)
+// RevisionDir returns the promotion target directory for a revision. All
+// inputs are validated; the result is guaranteed to stay under <root>/labs.
+func (s *Store) RevisionDir(labID, nodeMAC string, seq int) (string, error) {
+	if !validComponent(labID) {
+		return "", fmt.Errorf("imaging: invalid lab id %q", labID)
+	}
+	if seq < 1 {
+		return "", fmt.Errorf("imaging: invalid revision seq %d", seq)
+	}
+	macClean, err := CleanMAC(nodeMAC)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(s.root, "labs", labID, macClean, fmt.Sprintf("rev_%d", seq)), nil
 }
 
-func (s *Store) revDir(labID, nodeMAC, macClean string, seq int) string {
-	return filepath.Join(s.root, "labs", labID, macClean, fmt.Sprintf("rev_%d", seq))
-}
-
-// RevDir returns the promotion path for a revision (exported for
-// HTTP handler use).
-func (s *Store) RevDir(labID, nodeMAC, macClean string, seq int) string {
-	return s.revDir(labID, nodeMAC, macClean, seq)
-}
-
-// OpenStaging creates (if needed) and returns a FileWriter for a file
-// inside the staging area identified by token. The caller writes the
-// partition blob and then calls Close.
-func (s *Store) OpenStaging(token, fileName string) (FileWriter, error) {
+// RecordStream appends (or replaces, by name) one FileInfo entry in the
+// staging token's .files.json index. The index is rewritten atomically
+// (temp file + rename) so a crash never leaves a half-written index.
+func (s *Store) RecordStream(token string, info FileInfo) error {
+	if !validToken(token) {
+		return fmt.Errorf("imaging: invalid token")
+	}
+	if !validName(info.Name) {
+		return fmt.Errorf("imaging: invalid partition name %q", info.Name)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if !isValidFileName(fileName) {
-		return nil, fmt.Errorf("imaging: invalid file name %q", fileName)
-	}
-
-	dir := s.servingDir(token)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, fmt.Errorf("imaging: create staging file dir: %w", err)
-	}
-
-	fullPath := s.stagingFile(token, fileName)
-	fh, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("imaging: open staging file: %w", err)
-	}
-
-	h := sha256.New()
-
-	return &stagedFile{
-		file:   fh,
-		hash:   h,
-		path:   fullPath,
-		name:   fileName,
-		token:  token,
-		stager: s,
-	}, nil
-}
-
-// stagedFile is the FileWriter implementation for a staging file.
-type stagedFile struct {
-	file   *os.File
-	hash   hash.Hash
-	path   string
-	name   string
-	token  string
-	stager *Store
-}
-
-func (f *stagedFile) Write(p []byte) (int, error) {
-	return f.file.Write(p)
-}
-
-func (f *stagedFile) Hash() hash.Hash {
-	return f.hash
-}
-
-func (f *stagedFile) FilePath() string {
-	return f.path
-}
-
-func (f *stagedFile) Close() error {
-	return f.file.Close()
-}
-
-// isValidFileName checks that a file name is safe for the imaging store:
-// non-empty, no path separators, no leading dot, and reasonable length.
-func isValidFileName(name string) bool {
-	if name == "" || len(name) > 255 {
-		return false
-	}
-	if name[0] == '.' {
-		return false
-	}
-	if strings.Contains(name, "/") || strings.Contains(name, "\\") {
-		return false
-	}
-	return true
-}
-
-// NormaliseMAC returns the colon-free form of a MAC address for use in
-// filesystem paths.
-func NormaliseMAC(mac string) string {
-	return strings.ReplaceAll(mac, ":", "")
-}
-
-// revisionSeq returns the next sequence number for a node by scanning
-// existing rev_ prefixes in the mac_clean directory. Returns 1 if none
-// exist.
-func (s *Store) revisionSeq(labID, macClean string) (int, error) {
-	base := filepath.Join(s.root, "labs", labID, macClean)
-	entries, err := os.ReadDir(base)
+	files, err := s.readMetaLocked(token)
 	if err != nil && !os.IsNotExist(err) {
-		return 0, fmt.Errorf("imaging: read revision dir: %w", err)
+		return err
 	}
-	maxSeq := 0
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		if !strings.HasPrefix(e.Name(), "rev_") {
-			continue
-		}
-		var seq int
-		if n, err := fmt.Sscanf(e.Name(), "rev_%d", &seq); err == nil && n == 1 && seq > maxSeq {
-			maxSeq = seq
+	replaced := false
+	for i := range files {
+		if files[i].Name == info.Name {
+			files[i] = info
+			replaced = true
+			break
 		}
 	}
-	return maxSeq + 1, nil
+	if !replaced {
+		files = append(files, info)
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+
+	data, err := json.MarshalIndent(files, "", "  ")
+	if err != nil {
+		return fmt.Errorf("imaging: marshal file index: %w", err)
+	}
+	dir := s.stagingDir(token)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("imaging: create staging dir: %w", err)
+	}
+	tmp := s.metaPath(token) + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return fmt.Errorf("imaging: write file index: %w", err)
+	}
+	if err := os.Rename(tmp, s.metaPath(token)); err != nil {
+		return fmt.Errorf("imaging: rename file index: %w", err)
+	}
+	return nil
 }
 
-// PromotionResult holds the metadata of a successfully promoted revision.
-type PromotionResult struct {
-	RevisionID string
-	Seq        int
-	Manifest   *Manifest
+// Files returns the staged file index for a token. It returns an error
+// wrapping os.ErrNotExist when the token has no staging area (or no
+// successful stream yet).
+func (s *Store) Files(token string) ([]FileInfo, error) {
+	if !validToken(token) {
+		return nil, fmt.Errorf("imaging: invalid token")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readMetaLocked(token)
 }
 
-// CompleteTask finalises a staging directory: validates all files against
-// the supplied manifest (if any), computes SHA-256 digests, promotes the
-// files to the revision directory, writes manifest.json, and cleans up
-// the staging area. If sha256Manifest is non-empty it is used to validate
-// the set of file digests: if the computed combined digest disagrees,
-// staging is cleaned and an error is returned.
-func (s *Store) CompleteTask(token string, labID, nodeMAC string, seq int, sha256Manifest string) (*PromotionResult, error) {
+// readMetaLocked reads and parses .files.json. Callers must hold s.mu.
+func (s *Store) readMetaLocked(token string) ([]FileInfo, error) {
+	data, err := os.ReadFile(s.metaPath(token))
+	if err != nil {
+		return nil, err
+	}
+	var files []FileInfo
+	if err := json.Unmarshal(data, &files); err != nil {
+		return nil, fmt.Errorf("imaging: parse file index: %w", err)
+	}
+	return files, nil
+}
+
+// PurgeStaging removes the entire staging directory for a token. It is a
+// no-op when the token has no staging area. Any stream failure (checksum
+// mismatch, premature disconnect, index error) purges the whole token:
+// the worker must re-stream every partition, which keeps the fail-closed
+// invariant simple — a revision is promoted only from a fully re-streamed
+// staging set.
+func (s *Store) PurgeStaging(token string) error {
+	if !validToken(token) {
+		return fmt.Errorf("imaging: invalid token")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.RemoveAll(s.stagingDir(token)); err != nil {
+		return fmt.Errorf("imaging: purge staging: %w", err)
+	}
+	return nil
+}
+
+// StagingPath returns the staging file path for a partition blob. The
+// caller owns the file lifecycle; the path is validated to stay inside
+// <root>/staging/<token>/.
+func (s *Store) StagingPath(token, name string) (string, error) {
+	if !validToken(token) {
+		return "", fmt.Errorf("imaging: invalid token")
+	}
+	if !validName(name) {
+		return "", fmt.Errorf("imaging: invalid partition name %q", name)
+	}
+	return filepath.Join(s.stagingDir(token), name), nil
+}
+
+// Promote finalizes a completed CAPTURE task: every file in the token's
+// index is renamed from the staging directory into
+// <root>/labs/<lab>/<mac_clean>/rev_<seq>/, then manifest.json (listing
+// the server-computed SHA-256 digest and size of each file) is written and
+// renamed into place last, and the staging directory is removed.
+//
+// Promotion is atomic per file (same-filesystem rename). On any failure the
+// staging directory is preserved for forensics and a partially populated
+// revision directory is removed, so a revision is either fully promoted or
+// absent. The manifest never contains the lease token.
+func (s *Store) Promote(token, revisionID, labID, nodeMAC string, seq int) (*PromotionResult, error) {
+	if !validToken(token) {
+		return nil, fmt.Errorf("imaging: invalid token")
+	}
+	if revisionID == "" {
+		return nil, fmt.Errorf("imaging: empty revision id")
+	}
+	destDir, err := s.RevisionDir(labID, nodeMAC, seq)
+	if err != nil {
+		return nil, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	stagingDir := s.stagingDir(token)
-	filesDir := s.servingDir(token)
-
-	// Gather all staged files.
-	entries, err := os.ReadDir(filesDir)
+	files, err := s.readMetaLocked(token)
 	if err != nil {
-		return nil, fmt.Errorf("imaging: read staged files: %w", err)
+		return nil, fmt.Errorf("imaging: no staged files for token: %w", err)
 	}
-	if len(entries) == 0 {
-		return nil, fmt.Errorf("imaging: no files staged for token %s", token)
+	if len(files) == 0 {
+		return nil, fmt.Errorf("imaging: no staged files for token")
+	}
+
+	staging := s.stagingDir(token)
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return nil, fmt.Errorf("imaging: create revision dir: %w", err)
+	}
+
+	// Rename data files first; the manifest goes last so its presence is
+	// the completion marker for readers.
+	for _, fi := range files {
+		src := filepath.Join(staging, fi.Name)
+		if _, err := os.Stat(src); err != nil {
+			s.rollbackPromotion(destDir)
+			return nil, fmt.Errorf("imaging: staged file %q missing: %w", fi.Name, err)
+		}
+		dst := filepath.Join(destDir, fi.Name)
+		if err := os.Rename(src, dst); err != nil {
+			s.rollbackPromotion(destDir)
+			return nil, fmt.Errorf("imaging: promote %q: %w", fi.Name, err)
+		}
 	}
 
 	manifest := Manifest{
-		RevisionID: token,
+		RevisionID: revisionID,
 		NodeMAC:    nodeMAC,
 		Seq:        seq,
+		Files:      files,
 	}
-
-	macClean := NormaliseMAC(nodeMAC)
-	destDir := s.revDir(labID, nodeMAC, macClean, seq)
-
-	// Process each file: compute SHA-256, collect manifest info.
-	manifestFiles := make([]FileInfo, 0, len(entries))
-	combined := sha256.New()
-
-	for _, e := range entries {
-		if e.IsDir() || e.Name() == ManifestFile {
-			continue
-		}
-		filePath := filepath.Join(filesDir, e.Name())
-		data, err := os.ReadFile(filePath)
-		if err != nil {
-			return nil, fmt.Errorf("imaging: read staged file %s: %w", e.Name(), err)
-		}
-
-		h := sha256.Sum256(data)
-		digest := h[:]
-		combined.Write(digest)
-
-		manifestFiles = append(manifestFiles, FileInfo{
-			Name:   e.Name(),
-			SHA256: hex.EncodeToString(digest),
-			Size:   int64(len(data)),
-		})
-
-		// Move file to destination (atomic rename).
-		destPath := filepath.Join(destDir, e.Name())
-		if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
-			_ = removeStaging(stagingDir)
-			return nil, fmt.Errorf("imaging: create dest dir: %w", err)
-		}
-		if err := os.Rename(filePath, destPath); err != nil {
-			_ = removeStaging(stagingDir)
-			return nil, fmt.Errorf("imaging: promote file %s: %w", e.Name(), err)
-		}
-	}
-
-	// Sort manifest files by name for deterministic ordering.
-	sort.Slice(manifestFiles, func(i, j int) bool {
-		return manifestFiles[i].Name < manifestFiles[j].Name
-	})
-	manifest.Files = manifestFiles
-
-	// Validate the sha256Manifest if provided.
-	if sha256Manifest != "" {
-		computed := hex.EncodeToString(combined.Sum(nil))
-		if computed != sha256Manifest {
-			// Digest mismatch — clean staging and reject.
-			_ = removeStaging(stagingDir)
-			return nil, fmt.Errorf(
-				"imaging: manifest digest mismatch: got %s, want %s",
-				computed, sha256Manifest,
-			)
-		}
-	}
-
-	// Write manifest.json atomically (write + rename).
 	manifestData, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
-		_ = removeStaging(stagingDir)
+		s.rollbackPromotion(destDir)
 		return nil, fmt.Errorf("imaging: marshal manifest: %w", err)
 	}
+	manifestData = append(manifestData, '\n')
 
-	manifestPath := filepath.Join(destDir, ManifestFile)
-	tmpManifest := manifestPath + ".tmp"
-	if err := os.WriteFile(tmpManifest, manifestData, 0644); err != nil {
-		_ = removeStaging(stagingDir)
-		return nil, fmt.Errorf("imaging: write manifest tmp: %w", err)
+	tmp := filepath.Join(staging, ManifestFile+".tmp")
+	if err := os.WriteFile(tmp, manifestData, 0o644); err != nil {
+		s.rollbackPromotion(destDir)
+		return nil, fmt.Errorf("imaging: write manifest: %w", err)
 	}
-	if err := os.Rename(tmpManifest, manifestPath); err != nil {
-		_ = removeStaging(stagingDir)
+	if err := os.Rename(tmp, filepath.Join(destDir, ManifestFile)); err != nil {
+		s.rollbackPromotion(destDir)
 		return nil, fmt.Errorf("imaging: promote manifest: %w", err)
 	}
 
-	// Clean up staging directory.
-	_ = removeStaging(stagingDir)
+	// Best-effort durability: flush the revision directory entry.
+	fsyncDir(destDir)
 
+	// Staging is fully consumed; drop it.
+	if err := os.RemoveAll(staging); err != nil {
+		return nil, fmt.Errorf("imaging: remove staging: %w", err)
+	}
+
+	sum := sha256.Sum256(manifestData)
 	return &PromotionResult{
-		RevisionID: token,
-		Seq:        seq,
-		Manifest:   &manifest,
+		Manifest:       &manifest,
+		ManifestSHA256: hex.EncodeToString(sum[:]),
 	}, nil
 }
 
-// RemoveStaging removes the staging directory for a token, cleaning up
-// in-progress writes on task failure.
-func (s *Store) RemoveStaging(token string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return removeStaging(s.stagingDir(token))
+// rollbackPromotion removes a partially populated revision directory after
+// a failed promotion. Staging is deliberately preserved for forensics.
+func (s *Store) rollbackPromotion(destDir string) {
+	_ = os.RemoveAll(destDir)
+	fsyncDir(filepath.Dir(destDir))
 }
 
-func removeStaging(path string) error {
-	if path == "" {
-		return nil
+// fsyncDir flushes a directory's entries; failures (unsupported on some
+// filesystems) are ignored — renames are already atomic without it.
+func fsyncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
 	}
-	return os.RemoveAll(path)
+	_ = d.Sync()
+	_ = d.Close()
 }
 
-// ServeManifest reads and returns the manifest.json for a revision directory.
-func (s *Store) ServeManifest(revDir string) (*Manifest, error) {
+// ReadManifest parses the manifest.json of a promoted revision directory.
+func ReadManifest(revDir string) (*Manifest, error) {
 	data, err := os.ReadFile(filepath.Join(revDir, ManifestFile))
 	if err != nil {
 		return nil, fmt.Errorf("imaging: read manifest: %w", err)
@@ -363,25 +431,3 @@ func (s *Store) ServeManifest(revDir string) (*Manifest, error) {
 	}
 	return &m, nil
 }
-
-// ServeFile opens a file from a revision directory for streaming.
-func (s *Store) ServeFile(revDir, fileName string) (io.ReadCloser, error) {
-	if !isValidFileName(fileName) {
-		return nil, fmt.Errorf("imaging: invalid file name %q", fileName)
-	}
-	path := filepath.Join(revDir, fileName)
-	return os.Open(path)
-}
-
-// RevisionSeq returns the next sequence number for a node, scanning
-// existing rev_ prefixes in the mac_clean directory. Returns 1 if none
-// exist. Exported for use by the store layer.
-func (s *Store) RevisionSeq(labID, macClean string) (int, error) {
-	return s.revisionSeq(labID, macClean)
-}
-
-// Now returns the current time — overridden in tests for determinism.
-var Now = time.Now
-
-// now returns the current UTC time.
-func now() time.Time { return Now().UTC() }

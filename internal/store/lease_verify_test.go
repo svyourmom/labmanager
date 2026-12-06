@@ -165,7 +165,7 @@ func TestVerifyLeaseRejections(t *testing.T) {
 	})
 }
 
-func TestCompleteTaskCaptureWithManifest(t *testing.T) {
+func TestCompleteTaskCaptureCommitsRevision(t *testing.T) {
 	ctx := context.Background()
 	const mac = "de:ad:be:ef:00:01"
 	s := testStore(t)
@@ -176,12 +176,18 @@ func TestCompleteTaskCaptureWithManifest(t *testing.T) {
 		t.Fatalf("VerifyLease: %v", err)
 	}
 
-	state, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "sha256:deadbeef", nil)
+	res, err := s.CompleteTask(ctx, l.Token, true, time.Now())
 	if err != nil {
 		t.Fatalf("CompleteTask: %v", err)
 	}
-	if state != StateIdle {
-		t.Errorf("returned node state = %q, want %q", state, StateIdle)
+	if res.NodeState != StateIdle {
+		t.Errorf("returned node state = %q, want %q", res.NodeState, StateIdle)
+	}
+	if res.RevisionID == "" || res.Seq != 1 {
+		t.Errorf("revision = (%q, seq %d), want a fresh id with seq 1", res.RevisionID, res.Seq)
+	}
+	if res.LabID != "lab1" || res.NodeMAC != mac {
+		t.Errorf("result identity = (%q, %q), want (lab1, %s)", res.LabID, res.NodeMAC, mac)
 	}
 
 	dbNode, err := s.GetNode(ctx, mac)
@@ -201,8 +207,28 @@ func TestCompleteTaskCaptureWithManifest(t *testing.T) {
 		Scan(&seq, &manifest); err != nil {
 		t.Fatalf("read revision: %v", err)
 	}
-	if seq != 1 || manifest != "sha256:deadbeef" {
-		t.Errorf("revision = (seq %d, manifest %q), want (1, \"sha256:deadbeef\")", seq, manifest)
+	if seq != 1 {
+		t.Errorf("revision seq = %d, want 1", seq)
+	}
+	// US-004: the manifest digest is server-computed at promotion time,
+	// so the row starts empty and is filled via SetRevisionManifest.
+	if manifest != "" {
+		t.Errorf("sha256_manifest = %q, want empty before SetRevisionManifest", manifest)
+	}
+
+	// The promotion digest lands via SetRevisionManifest.
+	if err := s.SetRevisionManifest(ctx, res.RevisionID, "sha256:abc123"); err != nil {
+		t.Fatalf("SetRevisionManifest: %v", err)
+	}
+	rev, err := s.GetRevision(ctx, res.RevisionID)
+	if err != nil {
+		t.Fatalf("GetRevision: %v", err)
+	}
+	if rev.SHA256Manifest != "sha256:abc123" {
+		t.Errorf("sha256_manifest = %q, want %q", rev.SHA256Manifest, "sha256:abc123")
+	}
+	if err := s.SetRevisionManifest(ctx, "no-such-revision", "x"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("SetRevisionManifest(unknown) err = %v, want ErrNotFound", err)
 	}
 }
 
@@ -227,25 +253,33 @@ func TestCompleteTaskVariants(t *testing.T) {
 		return s, l
 	}
 
-	t.Run("capture without manifest is allowed", func(t *testing.T) {
-		// US-003 keeps the manifest optional; US-004 makes it mandatory.
+	t.Run("capture success always commits a revision", func(t *testing.T) {
+		// US-004: every successful CAPTURE commits revision metadata;
+		// the manifest digest follows at staging-promotion time.
 		s, l := verified(t, ModeCapture)
-		state, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "", nil)
+		res, err := s.CompleteTask(ctx, l.Token, true, time.Now())
 		if err != nil {
 			t.Fatalf("CompleteTask: %v", err)
 		}
-		if state != StateIdle {
-			t.Errorf("node state = %q, want %q", state, StateIdle)
+		if res.NodeState != StateIdle {
+			t.Errorf("node state = %q, want %q", res.NodeState, StateIdle)
 		}
-		if n := countRevisions(t, s, mac); n != 0 {
-			t.Errorf("revisions = %d, want 0 (no manifest provided)", n)
+		if res.RevisionID == "" || res.Seq != 1 {
+			t.Errorf("revision = (%q, seq %d), want a fresh id with seq 1", res.RevisionID, res.Seq)
+		}
+		if n := countRevisions(t, s, mac); n != 1 {
+			t.Errorf("revisions = %d, want 1", n)
 		}
 	})
 
-	t.Run("deploy ignores manifest", func(t *testing.T) {
+	t.Run("deploy commits no revision", func(t *testing.T) {
 		s, l := verified(t, ModeDeploy)
-		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "sha256:x", nil); err != nil {
+		res, err := s.CompleteTask(ctx, l.Token, true, time.Now())
+		if err != nil {
 			t.Fatalf("CompleteTask: %v", err)
+		}
+		if res.RevisionID != "" || res.Seq != 0 {
+			t.Errorf("revision = (%q, seq %d), want empty (DEPLOY captures nothing)", res.RevisionID, res.Seq)
 		}
 		if n := countRevisions(t, s, mac); n != 0 {
 			t.Errorf("revisions = %d, want 0 (DEPLOY captures nothing)", n)
@@ -254,12 +288,15 @@ func TestCompleteTaskVariants(t *testing.T) {
 
 	t.Run("failure halts the node", func(t *testing.T) {
 		s, l := verified(t, ModeCapture)
-		state, err := s.CompleteTask(ctx, l.Token, false, time.Now(), "", nil)
+		res, err := s.CompleteTask(ctx, l.Token, false, time.Now())
 		if err != nil {
 			t.Fatalf("CompleteTask: %v", err)
 		}
-		if state != StateErrorHalt {
-			t.Errorf("returned node state = %q, want %q", state, StateErrorHalt)
+		if res.NodeState != StateErrorHalt {
+			t.Errorf("returned node state = %q, want %q", res.NodeState, StateErrorHalt)
+		}
+		if res.RevisionID != "" {
+			t.Errorf("revision id = %q, want empty on failure", res.RevisionID)
 		}
 		dbNode, err := s.GetNode(ctx, mac)
 		if err != nil || dbNode.State != StateErrorHalt {
@@ -277,7 +314,7 @@ func TestCompleteTaskVariants(t *testing.T) {
 		armNode(t, s, "lab1", mac, StateArmedCapture)
 		l := mustLease(t, s, mac, "lab1", ModeCapture, "", time.Now().Add(time.Hour))
 
-		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "", nil); !errors.Is(err, ErrNotFound) {
+		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now()); !errors.Is(err, ErrNotFound) {
 			t.Errorf("err = %v, want ErrNotFound", err)
 		}
 		// Nothing may mutate: node still armed, lease still PENDING.
@@ -289,17 +326,17 @@ func TestCompleteTaskVariants(t *testing.T) {
 
 	t.Run("unknown token", func(t *testing.T) {
 		s := testStore(t)
-		if _, err := s.CompleteTask(ctx, "no-such-token", true, time.Now(), "", nil); !errors.Is(err, ErrNotFound) {
+		if _, err := s.CompleteTask(ctx, "no-such-token", true, time.Now()); !errors.Is(err, ErrNotFound) {
 			t.Errorf("err = %v, want ErrNotFound", err)
 		}
 	})
 
 	t.Run("double complete", func(t *testing.T) {
 		s, l := verified(t, ModeCapture)
-		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "", nil); err != nil {
+		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now()); err != nil {
 			t.Fatalf("first CompleteTask: %v", err)
 		}
-		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now(), "", nil); !errors.Is(err, ErrNotFound) {
+		if _, err := s.CompleteTask(ctx, l.Token, true, time.Now()); !errors.Is(err, ErrNotFound) {
 			t.Errorf("second CompleteTask err = %v, want ErrNotFound", err)
 		}
 	})
