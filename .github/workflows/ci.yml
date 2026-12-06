@@ -1,0 +1,50 @@
+name: CI
+
+# Per-story gates from PRD.json -> verification, enforced on every push and PR.
+# Milestone gates (golangci-lint, test-e2e-pxe, docker build) run locally at
+# phase boundaries and are intentionally NOT part of this workflow.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  gates:
+    name: vet / test / shellcheck / fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Not gofmt'd:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test (race detector)
+        run: go test -race -timeout 300s ./...
+
+      - name: shellcheck
+        run: |
+          files=$(find worker scripts -type f \( -name '*.sh' -o -name 'init' \) 2>/dev/null || true)
+          if [ -n "$files" ]; then
+            # shellcheck disable=SC2086
+            shellcheck $files
+          else
+            echo "no shell files to check"
+          fi
+
+      - name: PRD.json is valid JSON
+        run: jq empty PRD.json

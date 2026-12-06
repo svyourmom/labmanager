@@ -44,6 +44,12 @@ At phase boundaries (after US-006, US-010, US-012) the maintainers run
 `make lint`, `make test-e2e-pxe`, and `make docker`. These are not per-PR
 blockers, but your story must not regress them.
 
+## CI
+
+GitHub Actions (`.github/workflows/ci.yml`) enforces the per-story gates on
+every push and PR: `gofmt`, `go vet`, `go test -race`, `shellcheck`, and a
+`PRD.json` validity check. A red CI means the story isn't done.
+
 ## Agent contributors
 
 `PROMPT.md` is the complete execution contract for autonomous agents (Ralph
