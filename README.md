@@ -5,9 +5,10 @@
 > ⚠️ **Pre-alpha — this project is NOT usable yet.** labmanager is being built
 > in the open, one user story at a time, against a public backlog. Most of
 > the feature list below is still aspirational. Current progress:
-> **3 / 12 stories complete** (the internal state store, the fail-closed
-> iPXE boot endpoint, and the one-shot lease verify/complete API — nothing
-> user-facing works end-to-end yet). Track progress via the
+> **4 / 12 stories complete** (the internal state store, the fail-closed
+> iPXE boot endpoint, the one-shot lease verify/complete API, and the
+> revision storage engine with manifest checksums — nothing user-facing
+> works end-to-end yet). Track progress via the
 > [story issues](https://github.com/svyourmom/labmanager/issues?q=label%3Astory).
 
 Bare-metal lab state manager: snapshot and restore per-node disk images across a
@@ -26,7 +27,7 @@ manual flash-drive provisioning.
 | SQLite state store (labs, nodes, revisions, one-shot leases) | US-001 | ✅ ready *(internal foundation only — not user-facing)* |
 | Fail-closed dynamic iPXE endpoint (`GET /boot/ipxe`) | US-002 | ✅ ready |
 | One-shot lease verify & task-complete API | US-003 | ✅ ready |
-| Revision storage engine + manifest checksums | US-004 | 📋 planned |
+| Revision storage engine + manifest checksums | US-004 | ✅ ready |
 | Ephemeral BusyBox initramfs worker (capture/deploy) | US-005 | 📋 planned |
 | `labmanagerctl` CLI (register, capture, deploy, rollback, status) | US-006 | 📋 planned |
 | Wake-on-LAN lab group switching | US-007 | 📋 planned |

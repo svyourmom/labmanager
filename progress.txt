@@ -142,3 +142,50 @@ verification output, and any environment deviations.
   US-002 fail-closed regression byte-exact (12-byte "#!ipxe\nexit\n").
 - Merged via fast-forward: 14ee0d4 (feat, worker) + 836eae3 (review
   fixes). PRD.json US-003 passes: true. README 3/12. Issue #3 closed.
+
+## 2026-12-06 — US-004: Revision Storage Engine & Manifest Checksums
+
+- Worker delivery (2eca2c1, committed verbatim for attribution) had eight
+  confirmed defects found in orchestrator review; corrections landed as a
+  separate commit 6219117 on the same branch, merged ff into main.
+- Worker drift incident #3 (pattern now established): US-002 committed in
+  /tmp; US-003 deleted its worktree; US-004 left all changes uncommitted in
+  the MAIN workspace on main instead of its worktree. Future worker prompts
+  must pin the worktree path and verify git rev-parse --show-toplevel —
+  or implement stories orchestrator-directly.
+- Defects corrected:
+  (1) stream hash never fed — staged blobs were written unverified while
+  the client digest went unused; streams now tee through SHA-256 + byte
+  counter, fsync, then compare against X-SHA256/X-Size;
+  (2) artifact route 404'd on the UUID URLs VerifyHandler emits (and
+  manifest.json was reserved against its own serving); wildcard
+  /api/v1/images/{lab}/{mac}/{rev}/{file} now resolves the revision via
+  store.GetRevision and validates URL lab/mac against the row;
+  (3) promote-before-validate: CompleteTask mutated lease/node state
+  before promotion ran; orchestration is now pre-flight (>=1 staged file
+  for capture success, else 400, nothing mutated) -> CompleteTask ->
+  Promote -> SetRevisionManifest;
+  (4) stream auth inverted the lease state machine (VerifyLease consumes
+  PENDING); streaming now requires an already-CONSUMED, unexpired CAPTURE
+  lease — PENDING tokens get the generic 403 with zero mutation;
+  (5) lease token leaked into manifest.json (served unauthenticated on
+  the LAN); manifest now carries revision UUID, node MAC, seq, files only;
+  (6) layering violation: imaging.Store reached into the SQL store;
+  CompleteTask now returns *CompleteResult and the server wires the two;
+  (7) 5s http.Server.ReadTimeout killed multi-GB uploads — removed;
+  (8) zero imaging tests — now ~30 test functions across internal/imaging
+  and internal/server (unit + full-flow integration).
+- Also fixed during testing: fsync-after-close in the stream handler made
+  every stream return 500 (tests caught it immediately — the suites earn
+  their keep).
+- Semantics worth remembering: CAPTURE success ALWAYS commits a revision
+  row (digest filled best-effort via SetRevisionManifest); checksum
+  mismatch / disconnect / empty blob purges the WHOLE token staging area
+  (a revision may only be promoted from a fully re-streamed set); failed
+  tasks purge staging; promotion failure rolls back the revision dir but
+  preserves staging for forensics; manifest.json is written LAST so a
+  revision dir with a manifest is always complete.
+- Artifact serving is unauthenticated by design (LAN-local, revision
+  UUIDs are unguessable); documented in code.
+- Gates: gofmt, go vet, go test -race ./... all green. PRD.json US-004
+  passes: true. README 4/12. Issue #4 closed.

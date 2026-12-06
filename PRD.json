@@ -81,7 +81,7 @@
         "Serve stored revision artifacts via GET /api/v1/images/{lab}/{mac}/{rev}/{file}.",
         "Abort and clean up partial staging directories if checksum validation fails or stream disconnects prematurely."
       ],
-      "passes": false
+      "passes": true
     },
     {
       "id": "US-005",
