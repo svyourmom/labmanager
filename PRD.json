@@ -38,7 +38,7 @@
         "Normalize and validate MAC addresses to lowercase colon-separated format (aa:bb:cc:dd:ee:ff) before persistence.",
         "go test -race ./internal/store/... passes with tests covering CRUD operations, foreign key enforcement, invalid MAC rejection, and concurrent write safety."
       ],
-      "passes": false
+      "passes": true
     },
     {
       "id": "US-002",

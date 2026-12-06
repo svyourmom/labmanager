@@ -27,3 +27,33 @@ verification output, and any environment deviations.
   No /dev/loop* and no nbd module — US-009 loopback tests must fall back to a
   QEMU guest or fixture harness; approach to be recorded when implemented.
 - GitHub: repo svyourmom/labmanager (GPL-3.0), branch main.
+[US-001] 2026-12-06 — SQLite State Store & Schema Migrations — PASSES
+- Driver decision: modernc.org/sqlite v1.64.0 (pure Go, no CGO) over
+  mattn/go-sqlite3 so contributors need no gcc. Verified via probe: DSN
+  _pragma params apply busy_timeout/foreign_keys/journal_mode(WAL);
+  time.Time binds and scans natively both directions.
+- Files: internal/store/{store.go,mac.go,lab.go,node.go,revision.go,lease.go}
+  + migrations/001_init.sql + 3 test files (15 tests).
+- Design notes:
+  * Open() verifies PRAGMA foreign_keys=1 at startup and fails loudly
+    rather than running with weaker guarantees; :memory: pinned to 1 conn,
+    file DBs keep default pool (WAL + busy_timeout queue concurrent writers).
+  * Migrations embedded via go:embed, applied in lexical order inside
+    transactions; scripts are idempotent (IF NOT EXISTS) so re-open is safe.
+  * NormalizeMAC accepts colon/dash/dot/space/bare-hex, rejects anything
+    that is not exactly 12 hex digits (fail-closed at the boundary).
+  * nodes.mac carries a GLOB CHECK constraint as defense in depth on top
+    of Go-side normalization.
+  * ConsumeLease implements the one-shot invariant early: conditional
+    UPDATE ... WHERE state='PENDING' inside a tx that also moves the node
+    to STREAMING; expiry checked against now.
+  * CreateRevision assigns seq = max(seq)+1 per node in-tx (callers never
+    compute it); UUID v4 from crypto/rand for revision ids + lease tokens.
+- Bug caught by tests during development: NormalizeMAC indexed out[17]
+  writing separators per hex digit instead of per byte — fixed to iterate
+  6 bytes; race detector + table tests now cover all accepted formats.
+- Gates: make vet OK; make test (go test -race) OK — 15/15 pass in
+  internal/store incl. FK enforcement, CHECK constraints, invalid MAC
+  rejection, 8-goroutine concurrent writes, and 8-racer single-winner
+  lease consumption; make shellcheck OK; gofmt clean.
+- No environment deviations for this story.
