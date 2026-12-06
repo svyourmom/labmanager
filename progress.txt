@@ -57,3 +57,7 @@ verification output, and any environment deviations.
   rejection, 8-goroutine concurrent writes, and 8-racer single-winner
   lease consumption; make shellcheck OK; gofmt clean.
 - No environment deviations for this story.
+- Deviation (US-001): GH_TOKEN can create issues but gets 403 on
+  comment/close (GraphQL addComment/closeIssue and REST equivalents).
+  Issue #1 must be closed manually by the maintainer, or the token needs
+  issues:write re-granted. Code work is unaffected.
