@@ -1,5 +1,14 @@
 # labmanager
 
+[![CI](https://github.com/svyourmom/labmanager/actions/workflows/ci.yml/badge.svg)](https://github.com/svyourmom/labmanager/actions/workflows/ci.yml)
+
+> ⚠️ **Pre-alpha — this project is NOT usable yet.** labmanager is being built
+> in the open, one user story at a time, against a public backlog. Most of
+> the feature list below is still aspirational. Current progress:
+> **1 / 12 stories complete** (the internal state store — nothing
+> user-facing works end-to-end yet). Track progress via the
+> [story issues](https://github.com/svyourmom/labmanager/issues?q=label%3Astory).
+
 Bare-metal lab state manager: snapshot and restore per-node disk images across a
 rack of physical machines over PXE — with a fail-closed boot policy, one-shot
 task leases, and no golden images.
@@ -8,6 +17,27 @@ labmanager lets you pivot an entire desk of nodes between mutually exclusive
 configurations (e.g. a three-node Kubernetes staging cluster ↔ a Windows
 workstation environment) without virtualization layers, node-level daemons, or
 manual flash-drive provisioning.
+
+## Feature status
+
+| Feature | Story | Status |
+| --- | --- | --- |
+| SQLite state store (labs, nodes, revisions, one-shot leases) | US-001 | ✅ ready *(internal foundation only — not user-facing)* |
+| Fail-closed dynamic iPXE endpoint (`GET /boot/ipxe`) | US-002 | 🚧 wip |
+| One-shot lease verify & task-complete API | US-003 | 📋 planned |
+| Revision storage engine + manifest checksums | US-004 | 📋 planned |
+| Ephemeral BusyBox initramfs worker (capture/deploy) | US-005 | 📋 planned |
+| `labmanagerctl` CLI (register, capture, deploy, rollback, status) | US-006 | 📋 planned |
+| Wake-on-LAN lab group switching | US-007 | 📋 planned |
+| UEFI NVRAM + Windows dirty-bit guardrails | US-008 | 📋 planned |
+| Offline image injection (`labmanagerctl inject`) | US-009 | 📋 planned |
+| 4 MiB fixed-chunk delta sync (`zstd --patch-from`) | US-010 | 📋 planned |
+| Embedded TFTP server + single-container packaging | US-011 | 📋 planned |
+| Embedded Web UI (dashboard, arming, inject upload) | US-012 | 📋 planned |
+
+Statuses: ✅ **ready** = merged, gated, tested · 🚧 **wip** = actively being
+implemented · 📋 **planned** = not started. The table is updated as stories
+land; `PRD.json` is the machine-readable source of truth.
 
 ## Core invariants (stop-ship rules)
 
@@ -32,7 +62,10 @@ make build               # bin/labmanagerd + bin/labmanagerctl
 make check               # per-story gates: vet + test + shellcheck
 ```
 
-## Repository layout
+Note: until the stories below land, the built binaries are placeholders —
+there is no working server or CLI yet.
+
+## Repository layout (planned)
 
 ```
 cmd/labmanagerd/       control-plane daemon (HTTP API + dynamic iPXE + TFTP + Web UI)
@@ -58,6 +91,6 @@ per-story gates, committed as `feat(US-XXX): <title>`, and flipped to
 `"passes": true` only when every gate exits 0. See `CONTRIBUTING.md` for
 humans and `PROMPT.md` for agents.
 
-Status: **Phase 0 scaffold.** No stories completed yet.
+Status: **Phase 1 in progress** — see [Feature status](#feature-status) above.
 
 License: GPL-3.0 — see [LICENSE](LICENSE).
