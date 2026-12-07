@@ -108,7 +108,7 @@
         "Support both human-readable table output and --json structured output.",
         "Integration tests execute labmanagerctl commands against an ephemeral labmanagerd server and verify exit codes and state mutations."
       ],
-      "passes": false
+      "passes": true
     },
     {
       "id": "US-007",

@@ -274,3 +274,38 @@ verification output, and any environment deviations.
   partition-table re-read (partprobe/blockdev) before new -part* nodes
   appear. The fixture harness uses stable by-id entries, so this is
   invisible until real hardware.
+
+## 2026-12-06 — US-006: labmanagerctl Core CLI Tooling (merged, local run)
+- Ran this story solo (no worker delegation) at the user's request, to
+  compare throughput against the hybrid pipeline. Local run: scaffold →
+  implement → test → review in one sitting, no dispatch/review round-trips.
+- Server side (internal/server/admin.go): authenticated /api/v1/admin
+  surface — GET/POST labs, GET/POST nodes, GET nodes/{mac} (node +
+  revisions + latest pending lease), POST leases (arm CAPTURE/DEPLOY,
+  transitions node to ARMED_*). Fail-closed: no LABMANAGER_ADMIN_TOKEN on
+  labmanagerd → every admin route 503s; bearer compare is constant-time
+  (crypto/subtle). Arming failure after lease creation marks the lease
+  FAILED so a stale PXE boot can never consume it.
+- CLI (cmd/labmanagerctl): lab create, node register, capture, deploy,
+  rollback, status; --json everywhere; --server/--token default to
+  LABMANAGER_SERVER/LABMANAGER_ADMIN_TOKEN. rollback resolves the target
+  revision client-side (latest, or --to SEQ) then arms DEPLOY.
+- stdlib flag gotcha handled: flag.Parse stops at the first positional, so
+  splitFlags() reorders "cmd <positional> --flag value" invocations before
+  parsing (lab create lab1 --name X works as users expect).
+- Integration tests (cmd/labmanagerctl/main_test.go): TestMain builds the
+  real binary; every test execs it against an ephemeral labmanagerd
+  (in-memory store + httptest). Covers exit codes, store mutations
+  (ARMED_CAPTURE/ARMED_DEPLOY, pending leases, revision targeting),
+  client-side validation, and auth fail-closed (503 disabled / 401 wrong
+  token). Two test-side fixes during the run: duplicate-key errors surface
+  raw SQLite constraint text (assert on "UNIQUE"/"constraint", not the
+  entity value), and LatestPendingLease ties on same-second created_at, so
+  rollback targeting is asserted via the CLI's JSON response instead.
+- Known sharp edge (pre-existing store behavior, not introduced here):
+  LatestPendingLease ORDER BY created_at DESC has second resolution; two
+  leases armed in the same second are ambiguous. Harmless for the single-
+  operator flow; worth a microsecond-precision column if it ever matters.
+- Gates: go vet, go test -race (all 5 packages), shellcheck — all green.
+  End-to-end smoke: labmanagerd (:memory:, admin token) + labmanagerctl
+  lab/node/capture/status against a live listener, text + JSON output.

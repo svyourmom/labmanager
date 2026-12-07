@@ -24,6 +24,15 @@ type nodeStore interface {
 	SetRevisionManifest(ctx context.Context, revisionID, sha256 string) error
 	VerifyLease(ctx context.Context, token string, now time.Time) (*store.Lease, *store.Node, error)
 	CompleteTask(ctx context.Context, token string, success bool, now time.Time) (*store.CompleteResult, error)
+	// Admin API (US-006).
+	CreateLab(ctx context.Context, id, name, description string) (*store.Lab, error)
+	ListLabs(ctx context.Context) ([]*store.Lab, error)
+	RegisterNode(ctx context.Context, labID, rawMAC, hostname, targetDevID, wolMAC string) (*store.Node, error)
+	ListNodes(ctx context.Context, labID string) ([]*store.Node, error)
+	UpdateNodeState(ctx context.Context, rawMAC, state string) error
+	CreateLease(ctx context.Context, nodeMAC, labID, mode, revisionID string, expiresAt time.Time) (*store.Lease, error)
+	SetLeaseState(ctx context.Context, token, state string) error
+	ListRevisions(ctx context.Context, rawMAC string) ([]*store.Revision, error)
 }
 
 // Server is the HTTP API server.
@@ -32,7 +41,8 @@ type Server struct {
 	srv          *http.Server
 	store        nodeStore
 	imagingStore *imaging.Store
-	serverURL    string // public base URL advertised to workers; falls back to the request Host when empty
+	serverURL    string   // public base URL advertised to workers; falls back to the request Host when empty
+	adminToken   string   // bearer token for /api/v1/admin; empty disables the admin API (fail-closed)
 }
 
 // New creates a new Server backed by the given store. serverURL is the base
@@ -64,6 +74,15 @@ func (s *Server) registerRoutes() {
 	s.httpr.HandleFunc("/boot/ipxe", s.handleBootIPXE)
 	s.httpr.HandleFunc("/api/v1/tasks/verify", s.VerifyHandler)
 	s.httpr.HandleFunc("/api/v1/tasks/complete", s.CompleteHandler)
+
+	// Admin API (US-006). Routes are always registered; requireAdmin fails
+	// closed with 503 when no admin token is configured.
+	s.httpr.HandleFunc("GET /api/v1/admin/labs", s.adminListLabs)
+	s.httpr.HandleFunc("POST /api/v1/admin/labs", s.adminCreateLab)
+	s.httpr.HandleFunc("GET /api/v1/admin/nodes", s.adminListNodes)
+	s.httpr.HandleFunc("POST /api/v1/admin/nodes", s.adminRegisterNode)
+	s.httpr.HandleFunc("GET /api/v1/admin/nodes/{mac}", s.adminNodeStatus)
+	s.httpr.HandleFunc("POST /api/v1/admin/leases", s.adminCreateLease)
 	// Imaging endpoints (served when an imaging store is configured).
 	if s.imagingStore != nil {
 		streamH := &imaging.StreamHandler{

@@ -127,6 +127,41 @@ func (m *mockStore) CompleteTask(_ context.Context, token string, success bool, 
 	return res, nil
 }
 
+// Admin API methods (US-006): the task-path tests in this file never touch
+// the admin surface, so these stubs only exist to satisfy nodeStore.
+
+func (m *mockStore) CreateLab(_ context.Context, _, _, _ string) (*store.Lab, error) {
+	return nil, fmt.Errorf("mockStore: admin API unused in these tests")
+}
+
+func (m *mockStore) ListLabs(_ context.Context) ([]*store.Lab, error) {
+	return nil, fmt.Errorf("mockStore: admin API unused in these tests")
+}
+
+func (m *mockStore) RegisterNode(_ context.Context, _, _, _, _, _ string) (*store.Node, error) {
+	return nil, fmt.Errorf("mockStore: admin API unused in these tests")
+}
+
+func (m *mockStore) ListNodes(_ context.Context, _ string) ([]*store.Node, error) {
+	return nil, fmt.Errorf("mockStore: admin API unused in these tests")
+}
+
+func (m *mockStore) UpdateNodeState(_ context.Context, _, _ string) error {
+	return fmt.Errorf("mockStore: admin API unused in these tests")
+}
+
+func (m *mockStore) CreateLease(_ context.Context, _, _, _, _ string, _ time.Time) (*store.Lease, error) {
+	return nil, fmt.Errorf("mockStore: admin API unused in these tests")
+}
+
+func (m *mockStore) SetLeaseState(_ context.Context, _, _ string) error {
+	return fmt.Errorf("mockStore: admin API unused in these tests")
+}
+
+func (m *mockStore) ListRevisions(_ context.Context, _ string) ([]*store.Revision, error) {
+	return nil, fmt.Errorf("mockStore: admin API unused in these tests")
+}
+
 // activeLease returns a PENDING lease that has not expired.
 // The caller must set NodeMAC and Mode before using the returned lease, since
 // VerifyHandler looks up the node by lease.NodeMAC.

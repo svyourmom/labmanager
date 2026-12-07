@@ -42,6 +42,16 @@ func main() {
 
 	// Create and start the HTTP server.
 	srv := server.New(s, imgStore, *addr, *serverURL)
+
+	// Admin API (US-006): fail-closed — enabled only when
+	// LABMANAGER_ADMIN_TOKEN is set at startup.
+	if tok := os.Getenv("LABMANAGER_ADMIN_TOKEN"); tok != "" {
+		srv.EnableAdmin(tok)
+		log.Print("labmanagerd: admin API enabled (/api/v1/admin)")
+	} else {
+		log.Print("labmanagerd: admin API disabled (set LABMANAGER_ADMIN_TOKEN to enable)")
+	}
+
 	go func() {
 		log.Printf("labmanagerd: listening on %s", *addr)
 		if err := srv.Start(); err != nil {
