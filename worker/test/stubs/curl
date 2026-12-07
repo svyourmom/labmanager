@@ -1,0 +1,93 @@
+#!/bin/sh
+# Stub curl for the labmanager worker harness (worker/SPEC.md §5).
+#
+# Fixture protocol — $LABM_TEST_DIR/fixtures/<endpoint>:
+#   first line  = exit code curl would return (22 models HTTP >= 400)
+#   rest of file = response body printed to stdout
+# Endpoints: verify, stream, complete, and get.<url-basename> for artifact
+# GETs (bytes; optional get.<url-basename>.rc holds a non-zero exit code).
+#
+# Every call appends one line to $LABM_TEST_DIR/log/curl.log; stream bodies
+# are copied to log/stream-body-<n>-<partition>.bin for digest assertions.
+
+T="${LABM_TEST_DIR:?LABM_TEST_DIR not set}"
+FX="$T/fixtures"
+LOG="$T/log/curl.log"
+
+method=GET
+url=
+data=
+out=
+part=
+sum=
+size=
+lease=
+
+while [ $# -gt 0 ]; do
+	arg="$1"
+	shift
+	case "$arg" in
+	-X) method="$1"; shift ;;
+	-H)
+		case "$1" in
+		X-Lease-Token:*) lease=${1#X-Lease-Token:}; lease=${lease# } ;;
+		X-Partition-Name:*) part=${1#X-Partition-Name:}; part=${part# } ;;
+		X-SHA256:*) sum=${1#X-SHA256:}; sum=${sum# } ;;
+		X-Size:*) size=${1#X-Size:}; size=${size# } ;;
+		esac
+		shift ;;
+	-d | --data | --data-raw) data="$data$1"; shift ;;
+	--data-binary) data="$1"; shift ;;
+	-o) out="$1"; shift ;;
+	-*) : ;; # ignore combined short flags (e.g. -sf)
+	*) url="$arg" ;;
+	esac
+done
+
+tok=$(printf '%s' "$data" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+
+# respond ENDPOINT — print fixture body, exit with fixture rc (default 0).
+respond() {
+	f="$FX/$1"
+	if [ -f "$f" ]; then
+		rc=$(head -n 1 "$f")
+		tail -n +2 "$f"
+		exit "$rc"
+	fi
+	exit 0
+}
+
+case "$url" in
+*'/api/v1/tasks/verify'*)
+	printf 'VERIFY method=%s token=%s\n' "$method" "$tok" >> "$LOG"
+	respond verify
+	;;
+*'/api/v1/images/stream'*)
+	if [ -f "$LOG" ]; then
+		n=$(grep -c '^STREAM' "$LOG")
+	else
+		n=0
+	fi
+	printf 'STREAM n=%s token=%s name=%s sha256=%s size=%s\n' \
+		"$n" "$lease" "$part" "$sum" "$size" >> "$LOG"
+	body=${data#@}
+	if [ -n "$body" ] && [ -f "$body" ]; then
+		cp "$body" "$T/log/stream-body-$n-$part.bin"
+	fi
+	respond stream
+	;;
+*'/api/v1/tasks/complete'*)
+	printf 'COMPLETE %s\n' "$data" >> "$LOG"
+	respond complete
+	;;
+*) # artifact GET (SPEC §5.4)
+	base=${url##*/}
+	printf 'GET method=%s url=%s out=%s\n' "$method" "$url" "$out" >> "$LOG"
+	if [ -n "$out" ] && [ -f "$FX/get.$base" ]; then
+		cp "$FX/get.$base" "$out"
+	fi
+	rc=0
+	[ -f "$FX/get.$base.rc" ] && rc=$(cat "$FX/get.$base.rc")
+	exit "$rc"
+	;;
+esac

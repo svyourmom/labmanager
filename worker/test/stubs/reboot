@@ -1,0 +1,9 @@
+#!/bin/sh
+# Stub reboot for the labmanager worker harness.
+# In production `reboot -f` never returns; here it logs and creates the
+# log/rebooted sentinel so cases can assert the worker reached its exit path.
+
+T="${LABM_TEST_DIR:?LABM_TEST_DIR not set}"
+printf 'REBOOT %s\n' "$*" >> "$T/log/reboot.log"
+: > "$T/log/rebooted"
+exit 0

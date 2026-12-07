@@ -10,7 +10,7 @@ You are an autonomous systems engineering agent running in a continuous executio
    - `make vet`
    - `make test`
    - `make shellcheck` (when shell files were modified)
-   - `make -C worker check-rootfs` (when `worker/` was modified)
+   - `make -C worker check test check-rootfs` (when `worker/` was modified)
 5. Never mark `"passes": true` in `PRD.json` unless every applicable per-story gate exits with status `0`.
 6. Commit all changes atomically with message: `feat(US-XXX): <story title>`.
 7. Update `PRD.json` (`"passes": true`) and append a concise summary (commit SHA, key design decisions, test verification output, environment deviations) to `progress.txt`.

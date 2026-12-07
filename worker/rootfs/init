@@ -1,0 +1,171 @@
+#!/bin/sh
+# labmanager — ephemeral BusyBox initramfs worker (US-005).
+#
+# Contract: worker/SPEC.md (authoritative). The PLUMBING section below is
+# orchestrator-owned: implement task_capture/task_deploy in the WORKER
+# section and add helpers only below the WORKER banner. Never exit from a
+# task function — return a status; main() always ends in reboot -f.
+
+# =====================================================================
+# CONFIG — overridable for the fixture harness; defaults are production.
+# (SPEC §3 — do not rename or change defaults.)
+# =====================================================================
+: "${LABM_CMDLINE_FILE:=/proc/cmdline}"
+: "${LABM_BY_ID_DIR:=/dev/disk/by-id}"
+: "${LABM_SYSFS_NET:=/sys/class/net}"
+: "${LABM_SCRATCH_DIR:=/run/labmanager-worker}"
+: "${LABM_IFACE:=}"
+
+# =====================================================================
+# PLUMBING (orchestrator-owned; do not modify) — SPEC §4–§5
+# =====================================================================
+log() { printf 'labmanager-worker: %s\n' "$*"; }
+die() { log "FATAL: $*"; }
+
+# json_str KEY — read flat JSON from stdin, print KEY's string value.
+json_str() {
+	sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' |
+		head -n 1
+}
+
+# get_arg KEY — print the value of the first KEY=... token on the cmdline.
+get_arg() {
+	tr ' \t' '\n' < "$LABM_CMDLINE_FILE" |
+		sed -n 's/^'"$1"'=//p' | head -n 1
+}
+
+# detect_iface — echo the interface to use (LABM_IFACE override, else first
+# sysfs entry with carrier=1). Non-zero exit: none found.
+detect_iface() {
+	if [ -n "$LABM_IFACE" ]; then
+		printf '%s\n' "$LABM_IFACE"
+		return 0
+	fi
+	for d in "$LABM_SYSFS_NET"/*; do
+		[ -d "$d" ] || continue
+		if [ -r "$d/carrier" ] && [ "$(cat "$d/carrier")" = "1" ]; then
+			basename "$d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# dhcp_up IFACE — busybox udhcpc needs a lease script; use a no-op one.
+dhcp_up() {
+	printf '#!/bin/sh\nexit 0\n' > "$LABM_SCRATCH_DIR/udhcpc.sh" || return 1
+	chmod +x "$LABM_SCRATCH_DIR/udhcpc.sh" || return 1
+	udhcpc -q -n -t 5 -T 5 -i "$1" -s "$LABM_SCRATCH_DIR/udhcpc.sh"
+}
+
+# verify — POST /api/v1/tasks/verify; sets TASK_MODE, TARGET_DEV_ID,
+# MANIFEST_URL (empty when absent). Non-zero: lease invalid/unreachable.
+verify() {
+	vresp=$(curl -sf -X POST -H 'Content-Type: application/json' \
+		-d "{\"token\":\"$LABM_TOKEN\"}" \
+		"$LABM_SERVER/api/v1/tasks/verify") || return 1
+	TASK_MODE=$(printf '%s\n' "$vresp" | json_str mode)
+	TARGET_DEV_ID=$(printf '%s\n' "$vresp" | json_str target_dev_id)
+	# Consumed by task_deploy (worker section; SPEC §8).
+	# shellcheck disable=SC2034
+	MANIFEST_URL=$(printf '%s\n' "$vresp" | json_str manifest)
+	[ -n "$TASK_MODE" ] && [ -n "$TARGET_DEV_ID" ] || return 1
+	return 0
+}
+
+# complete_task true|false — best effort (SPEC §9 last row).
+complete_task() {
+	curl -sf -X POST -H 'Content-Type: application/json' \
+		-d "{\"token\":\"$LABM_TOKEN\",\"success\":$1}" \
+		"$LABM_SERVER/api/v1/tasks/complete" > /dev/null 2>&1 ||
+		log "WARNING: complete(success=$1) failed — lease expiry is the backstop"
+}
+
+# stream_blob NAME FILE — digest+stream one artifact (SPEC §5.2).
+# X-SHA256/X-Size are computed from the exact bytes streamed.
+# Called by task_capture/task_deploy (worker section).
+# shellcheck disable=SC2329
+stream_blob() {
+	sb_sum=$(sha256sum "$2" | cut -d' ' -f1) || return 1
+	sb_size=$(wc -c < "$2") || return 1
+	curl -sf -X POST \
+		-H "X-Lease-Token: $LABM_TOKEN" \
+		-H "X-Partition-Name: $1" \
+		-H "X-SHA256: $sb_sum" \
+		-H "X-Size: $sb_size" \
+		--data-binary "@$2" \
+		"$LABM_SERVER/api/v1/images/stream"
+}
+
+# abort_silent MSG — reboot without reporting (lease invalid, no network).
+abort_silent() {
+	die "$*"
+	finish
+}
+
+# abort_reported MSG — report failure to the server, then reboot.
+abort_reported() {
+	die "$*"
+	complete_task false
+	finish
+}
+
+# finish — the one and only exit path: reboot -f (SPEC §1).
+finish() {
+	sync 2>/dev/null || true
+	reboot -f
+	exit 0 # unreachable in production; keeps the harness deterministic
+}
+
+# main — SPEC §4.
+main() {
+	rm -rf "$LABM_SCRATCH_DIR"
+	mkdir -p "$LABM_SCRATCH_DIR" || abort_silent "cannot create scratch dir"
+
+	LABM_SERVER=$(get_arg labmanager.server)
+	LABM_TOKEN=$(get_arg labmanager.token)
+	LABM_MAC=$(get_arg labmanager.mac)
+	if [ -z "$LABM_SERVER" ] || [ -z "$LABM_TOKEN" ] || [ -z "$LABM_MAC" ]; then
+		abort_silent "missing labmanager.server/token/mac kernel arguments"
+	fi
+	log "server=$LABM_SERVER mac=$LABM_MAC (token hidden)"
+
+	iface=$(detect_iface) || abort_silent "no network interface with carrier"
+	log "interface=$iface"
+	dhcp_up "$iface" || abort_silent "udhcpc failed on $iface"
+
+	verify || abort_silent "verify failed — lease invalid or server unreachable"
+	log "mode=$TASK_MODE target=$TARGET_DEV_ID"
+
+	if [ ! -e "$LABM_BY_ID_DIR/$TARGET_DEV_ID" ]; then
+		abort_reported "target disk $TARGET_DEV_ID not present under $LABM_BY_ID_DIR"
+	fi
+
+	case "$TASK_MODE" in
+	CAPTURE) task_capture || abort_reported "capture failed" ;;
+	DEPLOY) task_deploy || abort_reported "deploy failed" ;;
+	*) abort_reported "unknown task mode: $TASK_MODE" ;;
+	esac
+
+	complete_task true
+	finish
+}
+
+# =====================================================================
+# WORKER (agent-implemented) — SPEC §7 (capture) and §8 (deploy).
+# Add helper functions below this banner only.
+# =====================================================================
+
+task_capture() {
+	# TODO(US-005): implement per worker/SPEC.md §7.
+	die "task_capture not implemented"
+	return 1
+}
+
+task_deploy() {
+	# TODO(US-005): implement per worker/SPEC.md §8.
+	die "task_deploy not implemented"
+	return 1
+}
+
+main

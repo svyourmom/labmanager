@@ -189,3 +189,41 @@ verification output, and any environment deviations.
   UUIDs are unguessable); documented in code.
 - Gates: gofmt, go vet, go test -race ./... all green. PRD.json US-004
   passes: true. README 4/12. Issue #4 closed.
+
+## 2026-12-07 — US-005 scaffold (orchestrator, hybrid mode)
+- US-005 runs hybrid per user choice: orchestrator scaffolds the contract,
+  fixture harness, and init plumbing; the delegated worker implements
+  task_capture/task_deploy below the WORKER banner in worker/rootfs/init.
+- Files: worker/SPEC.md (authoritative contract), worker/rootfs/init
+  (orchestrator-owned plumbing), worker/Makefile (check/test/check-rootfs),
+  worker/test/harness.sh (11 fixture cases; init runs under busybox ash,
+  /bin/sh is busybox on this host so fidelity is total), worker/test/stubs/
+  (curl/udhcpc/sfdisk/blkid/reboot/partclone.*; fixture protocol: first
+  line = exit code, remainder = response body; stream bodies are copied to
+  log/stream-body-N-NAME.bin for digest assertions).
+- Harness bites: against the scaffold init the 4 task cases fail
+  (capture_happy, deploy_happy, stream_rejected, deploy_digest_mismatch —
+  20 assertion failures); the 5 plumbing cases pass. Stubs were also
+  smoke-tested standalone; two stub bugs were caught and fixed before
+  dispatch (sfdisk defaulted to dump mode; partclone restore counter
+  counted its own log line, breaking the 0-based restore-N naming).
+- Design decisions (full detail in worker/SPEC.md): (1) CAPTURE uses a
+  two-stage partclone→scratch→zstd instead of the PRD's literal pipe —
+  busybox ash has no pipefail, so a masked partclone failure would
+  silently promote a truncated image whose digest matches the truncated
+  bytes; the two-stage form is byte-identical but checks every stage.
+  (2) DEPLOY verifies every artifact digest/size before any device write.
+  (3) Artifact names are self-describing: <kpart>.<fstype>.img.zst and
+  disk_geometry.sfdisk. (4) Blob→partition mapping: name-sorted blobs
+  (LC_ALL=C) against by-id-part* sorted by numeric suffix; count mismatch
+  fails closed. (5) verify failure → reboot WITHOUT complete (lease is
+  invalid/consumed; complete would 403 and the one-shot invariant forbids
+  retries).
+- Packaging gaps to resolve with US-011: worker.cpio.gz must bundle real
+  sfdisk (util-linux; absent on this host), partclone.*, zstd, curl; after
+  `sfdisk --force` the kernel may need a partition-table re-read before
+  new -part* nodes appear (fixture harness uses stable by-id entries).
+- Gates: shellcheck --shell=busybox clean (init + harness); root make
+  shellcheck clean; make -C worker check-rootfs builds worker.cpio.gz
+  (contains init). PROMPT.md per-story gates now include
+  `make -C worker check test check-rootfs` when worker/ is modified.
