@@ -171,7 +171,8 @@ then `GET $LABM_SERVER<prefix>/<name>`.
 
 Manifest parsing recipe (flat-JSON, sufficient for this shape): split file
 objects with `tr '{' '\n'`, keep lines containing `"name"`, and pull each key
-with the plumbing helper `json_str <key>`.
+with the plumbing helper `json_str <key>` (handles quoted strings and
+unquoted numbers alike — `size` is unquoted).
 
 ## 7. CAPTURE pipeline (`task_capture` — worker-implemented)
 
