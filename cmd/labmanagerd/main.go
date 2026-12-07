@@ -16,6 +16,7 @@ import (
 	"github.com/svyourmom/labmanager/internal/imaging"
 	"github.com/svyourmom/labmanager/internal/server"
 	"github.com/svyourmom/labmanager/internal/store"
+	"github.com/svyourmom/labmanager/internal/wol"
 )
 
 func main() {
@@ -42,6 +43,11 @@ func main() {
 
 	// Create and start the HTTP server.
 	srv := server.New(s, imgStore, *addr, *serverURL)
+
+	// WoL broadcaster for lab switching (US-007): magic packets go to
+	// 255.255.255.255:9 unless labmanagerd runs with a restricted network
+	// namespace, in which case --wake reports per-node send failures.
+	srv.SetWakeSender(&wol.UDPSender{})
 
 	// Admin API (US-006): fail-closed — enabled only when
 	// LABMANAGER_ADMIN_TOKEN is set at startup.

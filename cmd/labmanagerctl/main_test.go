@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/svyourmom/labmanager/internal/server"
 	"github.com/svyourmom/labmanager/internal/store"
@@ -391,5 +392,134 @@ func TestStatusJSON(t *testing.T) {
 	}
 	if len(parsed.Nodes) != 1 || parsed.Nodes[0].MAC != testMAC {
 		t.Fatalf("status --json: unexpected nodes: %+v", parsed.Nodes)
+	}
+}
+
+// ---------------------------------------------------------------- US-007 switch
+
+// TestSwitchCommand drives the full lab-switch flow through the CLI: a
+// two-node lab where one node carries an incomplete revision (must be
+// skipped in favor of the latest valid one) and a stale CAPTURE lease (must
+// be expired), plus a second node with a dedicated WoL MAC.
+func TestSwitchCommand(t *testing.T) {
+	st, url := newTestServer(t, testAdminToken)
+	ctx := context.Background()
+	seedLabAndNode(t, st) // lab1 + node aa:bb:cc:dd:ee:01
+
+	const mac2 = "aa:bb:cc:dd:ee:03"
+	if _, err := st.RegisterNode(ctx, testLabID, mac2, "node2", "SERIAL2", "aa:bb:cc:dd:ee:99"); err != nil {
+		t.Fatalf("seed node2: %v", err)
+	}
+	// Node 1: an incomplete revision followed by a valid one.
+	if _, err := st.CreateRevision(ctx, testLabID, testMAC, ""); err != nil {
+		t.Fatalf("seed incomplete rev: %v", err)
+	}
+	rev1Valid, err := st.CreateRevision(ctx, testLabID, testMAC, "sha256:one")
+	if err != nil {
+		t.Fatalf("seed valid rev: %v", err)
+	}
+	rev2Valid, err := st.CreateRevision(ctx, testLabID, mac2, "sha256:two")
+	if err != nil {
+		t.Fatalf("seed node2 rev: %v", err)
+	}
+	// A stale CAPTURE lease on node 1 that the switch must expire.
+	stale, err := st.CreateLease(ctx, testMAC, testLabID, store.ModeCapture, "", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("seed stale lease: %v", err)
+	}
+	if err := st.UpdateNodeState(ctx, testMAC, store.StateArmedCapture); err != nil {
+		t.Fatalf("pre-arm node1: %v", err)
+	}
+
+	// JSON run.
+	out, _, code := runCLI(t, url, testAdminToken, "--json", "switch", testLabID)
+	if code != 0 {
+		t.Fatalf("switch: exit %d\n%s", code, out)
+	}
+	var parsed switchResponse
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("switch --json: %v\n%s", err, out)
+	}
+	if parsed.LabID != testLabID || parsed.Wake || len(parsed.Nodes) != 2 {
+		t.Fatalf("switch response: %+v", parsed)
+	}
+	if parsed.ExpiredLeases != 1 {
+		t.Errorf("ExpiredLeases = %d, want 1", parsed.ExpiredLeases)
+	}
+	byMAC := map[string]switchNodeJSON{}
+	for _, n := range parsed.Nodes {
+		byMAC[n.MAC] = n
+	}
+	if n := byMAC[testMAC]; n.State != store.StateArmedDeploy || n.RevisionID != rev1Valid.ID || n.LeaseToken == "" {
+		t.Errorf("node1 switch entry: %+v (want ARMED_DEPLOY at %s)", n, rev1Valid.ID)
+	}
+	if n := byMAC[mac2]; n.State != store.StateArmedDeploy || n.RevisionID != rev2Valid.ID {
+		t.Errorf("node2 switch entry: %+v (want ARMED_DEPLOY at %s)", n, rev2Valid.ID)
+	}
+
+	// Store state agrees: both nodes ARMED_DEPLOY with fresh PENDING DEPLOY
+	// leases; the stale CAPTURE lease is EXPIRED.
+	for mac, wantRev := range map[string]string{testMAC: rev1Valid.ID, mac2: rev2Valid.ID} {
+		n, err := st.GetNode(ctx, mac)
+		if err != nil || n.State != store.StateArmedDeploy {
+			t.Fatalf("store: node %s = %v, %v; want ARMED_DEPLOY", mac, n, err)
+		}
+		l, err := st.LatestPendingLease(ctx, mac)
+		if err != nil || l.Mode != store.ModeDeploy || l.RevisionID != wantRev || l.State != store.LeasePending {
+			t.Fatalf("store: node %s lease = %v, %v; want PENDING DEPLOY at %s", mac, l, err, wantRev)
+		}
+	}
+	if l, err := st.GetLease(ctx, stale.Token); err != nil || l.State != store.LeaseExpired {
+		t.Fatalf("store: stale lease = %v, %v; want EXPIRED", l, err)
+	}
+
+	// Text run: operator-facing summary (arms a second round; the previous
+	// DEPLOY leases are the ones expired this time).
+	out, _, code = runCLI(t, url, testAdminToken, "switch", testLabID)
+	if code != 0 {
+		t.Fatalf("switch text: exit %d\n%s", code, out)
+	}
+	for _, want := range []string{"Lab " + testLabID + " switched", testMAC, mac2, "ARMED_DEPLOY"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("switch text output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestSwitchWakeWithoutSender covers the fail-closed wake path: the test
+// server has no WoL sender, so --wake must be refused BEFORE any mutation.
+func TestSwitchWakeWithoutSender(t *testing.T) {
+	st, url := newTestServer(t, testAdminToken)
+	ctx := context.Background()
+	seedLabAndNode(t, st)
+	if _, err := st.CreateRevision(ctx, testLabID, testMAC, "sha256:one"); err != nil {
+		t.Fatalf("seed rev: %v", err)
+	}
+
+	_, errOut, code := runCLI(t, url, testAdminToken, "switch", testLabID, "--wake")
+	if code == 0 {
+		t.Fatal("switch --wake without sender: exit 0, want non-zero")
+	}
+	if !strings.Contains(errOut, "wake") {
+		t.Errorf("switch --wake: stderr missing 'wake': %q", errOut)
+	}
+	// Nothing mutated: the node is still IDLE with no leases.
+	n, err := st.GetNode(ctx, testMAC)
+	if err != nil || n.State != store.StateIdle {
+		t.Fatalf("store: node state = %v, %v; want IDLE (switch refused)", n, err)
+	}
+	if _, err := st.LatestPendingLease(ctx, testMAC); err == nil {
+		t.Error("store: lease armed despite refused switch")
+	}
+}
+
+func TestSwitchUnknownLab(t *testing.T) {
+	_, url := newTestServer(t, testAdminToken)
+	_, errOut, code := runCLI(t, url, testAdminToken, "switch", "no-such-lab")
+	if code == 0 {
+		t.Fatal("switch unknown lab: exit 0, want non-zero")
+	}
+	if !strings.Contains(errOut, "no-such-lab") {
+		t.Errorf("switch unknown lab: stderr missing lab id: %q", errOut)
 	}
 }

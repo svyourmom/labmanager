@@ -13,6 +13,7 @@ import (
 	"github.com/svyourmom/labmanager/internal/imaging"
 	"github.com/svyourmom/labmanager/internal/ipxe"
 	"github.com/svyourmom/labmanager/internal/store"
+	"github.com/svyourmom/labmanager/internal/wol"
 )
 
 // nodeStore is the narrow set of store methods used by the HTTP handlers.
@@ -33,6 +34,8 @@ type nodeStore interface {
 	CreateLease(ctx context.Context, nodeMAC, labID, mode, revisionID string, expiresAt time.Time) (*store.Lease, error)
 	SetLeaseState(ctx context.Context, token, state string) error
 	ListRevisions(ctx context.Context, rawMAC string) ([]*store.Revision, error)
+	// Lab switching (US-007).
+	SwitchLab(ctx context.Context, labID string, now, expiresAt time.Time) (*store.SwitchResult, error)
 }
 
 // Server is the HTTP API server.
@@ -41,8 +44,9 @@ type Server struct {
 	srv          *http.Server
 	store        nodeStore
 	imagingStore *imaging.Store
-	serverURL    string // public base URL advertised to workers; falls back to the request Host when empty
-	adminToken   string // bearer token for /api/v1/admin; empty disables the admin API (fail-closed)
+	serverURL    string     // public base URL advertised to workers; falls back to the request Host when empty
+	adminToken   string     // bearer token for /api/v1/admin; empty disables the admin API (fail-closed)
+	wakeSender   wol.Sender // WoL broadcaster for lab switching (US-007); nil refuses wake requests
 }
 
 // New creates a new Server backed by the given store. serverURL is the base
@@ -83,6 +87,8 @@ func (s *Server) registerRoutes() {
 	s.httpr.HandleFunc("POST /api/v1/admin/nodes", s.adminRegisterNode)
 	s.httpr.HandleFunc("GET /api/v1/admin/nodes/{mac}", s.adminNodeStatus)
 	s.httpr.HandleFunc("POST /api/v1/admin/leases", s.adminCreateLease)
+	// Lab switching (US-007).
+	s.httpr.HandleFunc("POST /api/v1/admin/switch", s.adminSwitchLab)
 	// Imaging endpoints (served when an imaging store is configured).
 	if s.imagingStore != nil {
 		streamH := &imaging.StreamHandler{

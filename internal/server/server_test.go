@@ -162,6 +162,10 @@ func (m *mockStore) ListRevisions(_ context.Context, _ string) ([]*store.Revisio
 	return nil, fmt.Errorf("mockStore: admin API unused in these tests")
 }
 
+func (m *mockStore) SwitchLab(_ context.Context, _ string, _, _ time.Time) (*store.SwitchResult, error) {
+	return nil, fmt.Errorf("mockStore: admin API unused in these tests")
+}
+
 // activeLease returns a PENDING lease that has not expired.
 // The caller must set NodeMAC and Mode before using the returned lease, since
 // VerifyHandler looks up the node by lease.NodeMAC.

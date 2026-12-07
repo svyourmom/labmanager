@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/svyourmom/labmanager/internal/store"
+	"github.com/svyourmom/labmanager/internal/wol"
 )
 
 // Lease TTL bounds for admin-armed leases (seconds).
@@ -25,6 +26,12 @@ const (
 // EnableAdmin turns on the /api/v1/admin surface with the given bearer
 // token. An empty token leaves the surface disabled (fail-closed).
 func (s *Server) EnableAdmin(token string) { s.adminToken = token }
+
+// SetWakeSender installs the WoL broadcaster used by
+// POST /api/v1/admin/switch when wake is requested (US-007). With no sender
+// configured, wake requests are refused fail-closed — before any mutation —
+// so an operator never gets a silently half-performed switch.
+func (s *Server) SetWakeSender(sender wol.Sender) { s.wakeSender = sender }
 
 // requireAdmin authenticates an admin request. It writes the error response
 // and returns false when the request must not proceed.

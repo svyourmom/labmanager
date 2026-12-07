@@ -1,6 +1,7 @@
 // Command labmanagerctl is the labmanager operator CLI (US-006): lab
-// creation, node registration, capture/deploy/rollback arming, and status
-// inspection against a labmanagerd server.
+// creation, node registration, capture/deploy/rollback arming, atomic lab
+// switching with optional Wake-on-LAN (US-007), and status inspection
+// against a labmanagerd server.
 //
 // Every command supports --json for machine-readable output. The server URL
 // and admin token default to the LABMANAGER_SERVER / LABMANAGER_ADMIN_TOKEN
@@ -59,6 +60,22 @@ type leaseJSON struct {
 	State      string    `json:"state"`
 	ExpiresAt  time.Time `json:"expires_at"`
 	CreatedAt  time.Time `json:"created_at"`
+}
+
+type switchNodeJSON struct {
+	MAC        string `json:"mac"`
+	State      string `json:"state"`
+	RevisionID string `json:"revision_id"`
+	LeaseToken string `json:"lease_token"`
+	Woken      bool   `json:"woken"`
+	WakeError  string `json:"wake_error,omitempty"`
+}
+
+type switchResponse struct {
+	LabID         string           `json:"lab_id"`
+	ExpiredLeases int              `json:"expired_leases"`
+	Wake          bool             `json:"wake"`
+	Nodes         []switchNodeJSON `json:"nodes"`
 }
 
 type statusResponse struct {
@@ -131,6 +148,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return cmdArm(opts, stdout, rest, "DEPLOY")
 	case "rollback":
 		return cmdRollback(opts, stdout, rest)
+	case "switch":
+		return cmdSwitch(opts, stdout, rest)
 	case "status":
 		return cmdStatus(opts, stdout, rest)
 	default:
@@ -152,6 +171,9 @@ Commands:
   deploy <mac> --revision ID [--ttl 30m]               arm a DEPLOY lease
   rollback <mac> [--to SEQ] [--ttl 30m]                redeploy a revision
                                                        (default: latest)
+  switch <lab_id> [--wake] [--ttl 30m]                 atomically re-arm every
+                                                       node of a lab for DEPLOY
+                                                       (--wake: WoL broadcast)
   status [<mac>]                                       list labs/nodes, or
                                                        node detail + revisions
 
@@ -399,6 +421,66 @@ func cmdRollback(opts *options, stdout io.Writer, args []string) error {
 	}
 	fmt.Fprintf(stdout, "Rolling back %s to revision seq %d (%s)\n", mac, target.Seq, target.ID)
 	printLeaseArmed(stdout, out)
+	return nil
+}
+
+// cmdSwitch implements the lab switch (US-007): the server atomically
+// expires the lab's pending leases and re-arms every member node for DEPLOY
+// at its latest valid revision. --wake additionally broadcasts a WoL magic
+// packet per node (wol_mac preferred when configured).
+func cmdSwitch(opts *options, stdout io.Writer, args []string) error {
+	fs := flag.NewFlagSet("switch", flag.ContinueOnError)
+	fs.SetOutput(stdout)
+	wake := fs.Bool("wake", false, "broadcast Wake-on-LAN magic packets to the lab's nodes")
+	ttl := fs.Duration("ttl", 30*time.Minute, "lease TTL (e.g. 30m, 2h)")
+	fa, pos, err := splitFlags(args, map[string]bool{"ttl": true})
+	if err != nil {
+		return err
+	}
+	if err := fs.Parse(fa); err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("switch: usage: labmanagerctl switch <lab_id> [--wake] [--ttl 30m]")
+	}
+	secs := int(ttl.Seconds())
+	if secs < 0 {
+		return errors.New("ttl must not be negative")
+	}
+
+	var out switchResponse
+	body := map[string]any{
+		"lab_id":      pos[0],
+		"wake":        *wake,
+		"ttl_seconds": secs,
+	}
+	if err := opts.client().doJSON(context.Background(), "POST", "/api/v1/admin/switch", body, &out); err != nil {
+		return err
+	}
+	if opts.asJSON {
+		return writeJSON(stdout, out)
+	}
+
+	fmt.Fprintf(stdout, "Lab %s switched — %d pending lease(s) expired, %d node(s) armed for DEPLOY\n",
+		out.LabID, out.ExpiredLeases, len(out.Nodes))
+	w := tabwriter.NewWriter(stdout, 0, 4, 3, ' ', 0)
+	fmt.Fprintln(w, "MAC\tSTATE\tREVISION\tLEASE TOKEN\tWAKE")
+	for _, n := range out.Nodes {
+		wakeStr := "-"
+		switch {
+		case !out.Wake:
+		case n.Woken:
+			wakeStr = "woken"
+		default:
+			wakeStr = "FAILED: " + n.WakeError
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", n.MAC, n.State, n.RevisionID, n.LeaseToken, wakeStr)
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout)
+	fmt.Fprintln(stdout, "Nodes boot into their PXE worker, which consumes the lease once.")
 	return nil
 }
 
