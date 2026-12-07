@@ -54,7 +54,12 @@ LABM_BY_ID_DIR=/dev/disk/by-id         # udev by-id directory
 LABM_SYSFS_NET=/sys/class/net          # sysfs net directory
 LABM_SCRATCH_DIR=/run/labmanager-worker  # RAM scratch (tmpfs in production)
 LABM_IFACE=                            # optional: force interface (harness)
+LABM_EFI_DIR=/sys/firmware/efi         # UEFI firmware sysfs; presence = UEFI node
 ```
+
+`LABM_EFI_DIR` (US-008) gates the DEPLOY NVRAM boot-entry guardrail (§8 step
+7): when the directory exists the node booted via UEFI and the guardrail runs;
+otherwise (BIOS) it is skipped.
 
 ## 4. Global flow (implemented in plumbing `main`)
 
@@ -184,9 +189,20 @@ Ordered steps; **any failure aborts the task** (plumbing reports complete(false)
    **Zero partitions → fail.** For each partition, resolve its real path and
    probe `fstype=$(blkid -s TYPE -o value <real>)`; **empty fstype → fail**
    (probe all partitions before streaming anything).
-3. Dump geometry: `sfdisk -d <real> > "$LABM_SCRATCH_DIR/disk_geometry.sfdisk"`.
-4. Stream geometry: `stream_blob disk_geometry.sfdisk <that file>`.
-5. Per partition, in numeric order — **two-stage** (see deviation note):
+3. **NTFS dirty-bit guard (US-008).** For every partition whose probed fstype
+   is `ntfs`, run `ntfsfix -n <real>` (no-action: read-only, writes nothing)
+   and **fail closed** — with a descriptive, operator-actionable error — when:
+   - the output reports the volume **dirty** or **hibernated** (the image would
+     carry a broken Windows boot state into every lab session), or
+   - `ntfsfix` exits non-zero / prints nothing usable (**state cannot be
+     determined** — never guess), or
+   - an NTFS partition is present but `ntfsfix` is **not bundled** (cannot
+     verify cleanliness).
+   This runs **before** any geometry dump or stream. A clean NTFS volume (and
+   disks with no NTFS partitions at all) proceed unchanged.
+4. Dump geometry: `sfdisk -d <real> > "$LABM_SCRATCH_DIR/disk_geometry.sfdisk"`.
+5. Stream geometry: `stream_blob disk_geometry.sfdisk <that file>`.
+6. Per partition, in numeric order — **two-stage** (see deviation note):
    - `partclone.<fstype> -c -s <part-real> -o - > "$SCRATCH/<kpart>.raw"`
    - `zstd -c "$SCRATCH/<kpart>.raw" > "$SCRATCH/<kpart>.<fstype>.img.zst"`
    - `rm -f "$SCRATCH/<kpart>.raw"` (free RAM early)
@@ -223,6 +239,29 @@ is the one whose status matters. This deviation is recorded in progress.txt.
    `zstd -d -c "$SCRATCH/<blob>" | partclone.<fstype> -r -s - -o <part-real>`
    (pipe status = partclone's, which is checked; blobs are digest-verified so
    zstd cannot fail on valid input).
+7. **UEFI NVRAM boot-entry guard (US-008).** After every blob is restored, if
+   the node booted via UEFI (`$LABM_EFI_DIR` exists):
+   - Locate the restored ESP: the first partition whose `blkid -s TYPE` is
+     `vfat`; read its partition number and `blkid -s PARTUUID`.
+   - Snapshot `efibootmgr -v` and **verify** that some NVRAM entry references
+     the restored ESP's PARTUUID (case-insensitive). If so, the machine is
+     bootable — done.
+   - If no entry references the restored ESP (NVRAM wiped, or still pointing at
+     a stale ESP UUID from a different source disk), **restore** the known
+     vendor boot entries with
+     `efibootmgr --create --disk <target-real> --part <esp> --label <label>
+     --loader <path> --unicode` for Windows Boot Manager
+     (`/EFI/Microsoft/Boot/bootmgfw.efi`), Fedora (`/EFI/fedora/shim.efi`),
+     ubuntu (`/EFI/ubuntu/shimx64.efi`), and the universal removable fallback
+     `/EFI/BOOT/BOOTX64.EFI`. Entries already present are left untouched.
+
+   **This step is deliberately non-fatal.** The payload is already restored and
+   digest-intact, so a failure here (no vfat ESP found, `efibootmgr` not
+   bundled, or `--create` failing) is logged as a WARNING and the DEPLOY still
+   reports success — the worst case is falling back to the firmware boot menu,
+   not a corrupted image. BIOS nodes skip the step entirely. (Recreating the
+   full vendor list is best-effort bootability recovery; OS-targeted entry
+   selection is future work pending real-hardware validation.)
 
 ## 9. Fail-closed rule table
 
@@ -235,6 +274,7 @@ is the one whose status matters. This deviation is recorded in progress.txt.
 | Unknown mode | complete(false) + reboot -f |
 | Zero partitions (CAPTURE) | complete(false) + reboot -f |
 | Unknown/empty fstype (CAPTURE) | complete(false) + reboot -f, before any stream |
+| NTFS dirty/hibernated, state undeterminable, or `ntfsfix` missing (CAPTURE) | complete(false) + reboot -f, **before geometry dump/stream**, with a descriptive error (§7 step 3) |
 | sfdisk dump failure (CAPTURE) | complete(false) + reboot -f |
 | partclone/zstd failure (CAPTURE) | complete(false) + reboot -f |
 | Any stream failure | abort immediately: complete(false) + reboot -f |
@@ -243,6 +283,7 @@ is the one whose status matters. This deviation is recorded in progress.txt.
 | Geometry missing/empty (DEPLOY) | complete(false) + reboot -f |
 | sfdisk apply failure / blob-partition count mismatch | complete(false) + reboot -f |
 | partclone restore failure | complete(false) + reboot -f |
+| NVRAM guard: no ESP found / `efibootmgr` missing / `--create` failure (DEPLOY, UEFI) | **non-fatal** — log WARNING, DEPLOY still succeeds (§8 step 7); operator falls back to the firmware boot menu |
 | complete() call itself fails | log warning + reboot -f (best effort) |
 
 ## 10. File ownership rules (binding for the implementing agent)

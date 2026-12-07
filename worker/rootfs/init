@@ -15,6 +15,9 @@
 : "${LABM_SYSFS_NET:=/sys/class/net}"
 : "${LABM_SCRATCH_DIR:=/run/labmanager-worker}"
 : "${LABM_IFACE:=}"
+# UEFI firmware sysfs dir; its presence marks the node as UEFI-booted and
+# enables the US-008 NVRAM boot-entry guardrails during DEPLOY.
+: "${LABM_EFI_DIR:=/sys/firmware/efi}"
 
 # =====================================================================
 # PLUMBING (orchestrator-owned; do not modify) — SPEC §4–§5
@@ -188,6 +191,7 @@ enumerate_partitions() {
 
 	_i=0
 	while read -r _s _n _r; do
+		eval "PART_NUM_$_i='$_s'" # kernel partition number (by-id suffix)
 		eval "PART_REAL_$_i='$_r'"
 		eval "PART_NAME_$_i='$_n'"
 		_i=$((_i + 1))
@@ -216,6 +220,136 @@ probe_fstypes() {
 	return 0
 }
 
+# --- US-008 guardrails (worker-implemented) ---------------------------------
+#
+# PART_* globals are assigned via eval (POSIX sh has no arrays); see the note
+# on probe_fstypes — SC2154 on eval-generated refs is a false positive.
+
+# task_ntfs_guard — CAPTURE pre-flight (SPEC §7 step 3). Refuses to image a
+# dirty or hibernated NTFS volume: such an image would carry a broken Windows
+# boot state into every lab session. Runs after probe_fstypes and before any
+# geometry dump or stream. For every partition whose fstype is ntfs, run
+# 'ntfsfix -n' (no-action: read-only, writes nothing) and fail closed when the
+# volume is flagged dirty/hibernated or its state cannot be determined. Sets
+# ntfs_check_error (a descriptive, operator-actionable message) on failure.
+# Returns 0 when every NTFS partition is clean, or there are none.
+# shellcheck disable=SC2154
+task_ntfs_guard() {
+	ntfs_check_error=
+	_ntfs_i=0
+	while [ "$_ntfs_i" -lt "$PART_COUNT" ]; do
+		eval "_ntfs_fstype=\$PART_FSTYPE_$_ntfs_i"
+		eval "_ntfs_real=\$PART_REAL_$_ntfs_i"
+		if [ "$_ntfs_fstype" = ntfs ]; then
+			_ntfs_base=$(basename "$_ntfs_real")
+			_ntfs_out="$LABM_SCRATCH_DIR/ntfsfix-$_ntfs_i.out"
+			if ! command -v ntfsfix >/dev/null 2>&1; then
+				ntfs_check_error="ntfsfix is not available — cannot verify NTFS volume $_ntfs_base is clean; refusing to capture"
+				log "ERROR: $ntfs_check_error"
+				return 1
+			fi
+			log "ntfs: checking $_ntfs_base with 'ntfsfix -n' (read-only)"
+			ntfsfix -n "$_ntfs_real" > "$_ntfs_out" 2>&1
+			_ntfs_rc=$?
+			# Descriptive flag check first, so a dirty volume that also exits
+			# non-zero still reports *why* it was rejected.
+			if grep -qiE 'dirty|hibernat' "$_ntfs_out"; then
+				ntfs_check_error="NTFS volume $_ntfs_base is flagged dirty or hibernated — refusing to capture (boot the machine, run 'chkdsk /f' or shut it down cleanly, then retry)"
+				log "ERROR: $ntfs_check_error"
+				return 1
+			fi
+			if [ "$_ntfs_rc" -ne 0 ]; then
+				ntfs_check_error="ntfsfix could not determine the state of NTFS volume $_ntfs_base (exit $_ntfs_rc) — refusing to capture"
+				log "ERROR: $ntfs_check_error"
+				return 1
+			fi
+			log "ntfs: $_ntfs_base is clean"
+		fi
+		_ntfs_i=$((_ntfs_i + 1))
+	done
+	return 0
+}
+
+# task_efi_boot_entries DISK_REAL — DEPLOY post-restore NVRAM guardrail
+# (SPEC §8 step 7). On UEFI nodes the firmware NVRAM may still point at boot
+# entries whose partition UUIDs no longer match the restored ESP (the restore
+# rewrites the ESP; some firmwares drop NVRAM entries outright). Verify the
+# vendor boot entries against the restored ESP and recreate any missing one
+# with 'efibootmgr --create', so the machine is bootable after imaging.
+#
+# Non-fatal by design: the payload is already restored and digest-intact, so a
+# failure here degrades to "use the firmware boot menu" rather than marking a
+# good deployment failed (SPEC §9). DISK_REAL is the resolved target disk
+# (e.g. /dev/sda), passed to efibootmgr --disk.
+# shellcheck disable=SC2154
+task_efi_boot_entries() {
+	_efi_disk=$1
+	if [ ! -d "$LABM_EFI_DIR" ]; then
+		log "uefi: not a UEFI node — skipping NVRAM boot-entry guardrail"
+		return 0
+	fi
+	if ! command -v efibootmgr >/dev/null 2>&1; then
+		log "uefi: WARNING — efibootmgr not available; cannot verify NVRAM boot entries (image intact; use the firmware boot menu)"
+		return 0
+	fi
+
+	# Locate the restored ESP: first partition whose blkid TYPE is vfat.
+	_esp_partno=
+	_esp_uuid=
+	_esp_i=0
+	while [ "$_esp_i" -lt "$PART_COUNT" ]; do
+		eval "_esp_real=\$PART_REAL_$_esp_i"
+		eval "_esp_num=\$PART_NUM_$_esp_i"
+		_esp_ft=$(blkid -s TYPE -o value "$_esp_real")
+		if [ "$_esp_ft" = vfat ]; then
+			_esp_partno="$_esp_num"
+			_esp_uuid=$(blkid -s PARTUUID -o value "$_esp_real")
+			break
+		fi
+		_esp_i=$((_esp_i + 1))
+	done
+	if [ -z "$_esp_partno" ] || [ -z "$_esp_uuid" ]; then
+		log "uefi: WARNING — no vfat ESP partition with a PARTUUID found on the target; cannot verify NVRAM boot entries"
+		return 0
+	fi
+	log "uefi: restored ESP is partition $_esp_partno (PARTUUID $_esp_uuid)"
+
+	_efi_before="$LABM_SCRATCH_DIR/efibootmgr-before.out"
+	efibootmgr -v > "$_efi_before" 2>&1 || true
+
+	# Verified when some NVRAM entry already references the restored ESP.
+	if grep -qiF -- "$_esp_uuid" "$_efi_before"; then
+		log "uefi: NVRAM boot entries reference the restored ESP — verified"
+		return 0
+	fi
+
+	log "uefi: no NVRAM entry references the restored ESP — recreating vendor boot entries"
+	# Known vendor entries to ensure exist: '<label>|<loader path on the ESP>'.
+	# Best-effort recovery for a wiped/stale NVRAM; an extra entry is a harmless
+	# boot-menu option. OS-targeted selection is future work (real hardware).
+	for _efi_entry in \
+		'Windows Boot Manager|/EFI/Microsoft/Boot/bootmgfw.efi' \
+		'Fedora|/EFI/fedora/shim.efi' \
+		'ubuntu|/EFI/ubuntu/shimx64.efi' \
+		'linux-fallback|/EFI/BOOT/BOOTX64.EFI'; do
+		_efi_label=${_efi_entry%%|*}
+		_efi_loader=${_efi_entry#*|}
+		if grep -qiF -- "$_efi_label" "$_efi_before"; then
+			log "uefi: boot entry '$_efi_label' already present — leaving as-is"
+			continue
+		fi
+		log "uefi: recreating boot entry '$_efi_label' -> $_efi_loader (ESP partition $_esp_partno)"
+		if efibootmgr --create --disk "$_efi_disk" --part "$_esp_partno" \
+			--label "$_efi_label" --loader "$_efi_loader" --unicode \
+			> "$LABM_SCRATCH_DIR/efibootmgr-create.out" 2>&1; then
+			log "uefi: '$_efi_label' recreated"
+		else
+			log "uefi: WARNING — could not recreate '$_efi_label'; use the firmware boot menu"
+		fi
+	done
+	return 0
+}
+
 # PART_* globals are assigned via eval (POSIX sh has no arrays); see the
 # note on probe_fstypes — SC2154 on eval-generated refs is a false positive.
 # shellcheck disable=SC2154
@@ -233,6 +367,10 @@ task_capture() {
 
 	# Probe all fstypes via blkid BEFORE any streaming.
 	probe_fstypes || return 1
+
+	# US-008: refuse to image a dirty/hibernated NTFS volume, before any
+	# geometry dump or stream (SPEC §7 step 3, §9).
+	task_ntfs_guard || return 1
 
 	# Dump geometry.
 	sfdisk -d "$_target_real" > "$LABM_SCRATCH_DIR/disk_geometry.sfdisk" || return 1
@@ -372,6 +510,10 @@ task_deploy() {
 
 		_i=$((_i + 1))
 	done
+
+	# US-008: on UEFI nodes, verify/restore the firmware boot entries against
+	# the restored ESP (SPEC §8 step 7, §9). Non-fatal: the payload is intact.
+	task_efi_boot_entries "$_target_real"
 
 	return 0
 }

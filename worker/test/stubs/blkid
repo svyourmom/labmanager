@@ -1,20 +1,34 @@
 #!/bin/sh
 # Stub blkid for the labmanager worker harness.
-# `blkid -s TYPE -o value DEV` → logs BLKID, prints fixtures/blkid.<basename>
-# (e.g. fixtures/blkid.vda1 containing "ext4"). Missing/empty fixture → prints
-# nothing (models an unknown filesystem; worker must fail closed).
+# `blkid -s <TAG> -o value DEV` → logs BLKID, prints the fixture for <TAG>:
+#   -s TYPE     → fixtures/blkid.<basename>       (e.g. "ext4", "vfat", "ntfs")
+#   -s PARTUUID → fixtures/blkid.<basename>.partuuid
+# Missing/empty fixture → prints nothing (models an unknown filesystem; the
+# worker must fail closed).
 
 T="${LABM_TEST_DIR:?LABM_TEST_DIR not set}"
 dev=
+tag=
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-	-s | -o) shift 2 ;;
-	*) dev="$1"; shift ;;
+	-s)
+		tag="$2"
+		shift 2
+		;;
+	-o) shift 2 ;;
+	*)
+		dev="$1"
+		shift
+		;;
 	esac
 done
 
 base=$(basename "$dev")
-printf 'BLKID dev=%s\n' "$base" >> "$T/log/blkid.log"
-[ -f "$T/fixtures/blkid.$base" ] && cat "$T/fixtures/blkid.$base"
+printf 'BLKID dev=%s tag=%s\n' "$base" "$tag" >> "$T/log/blkid.log"
+if [ "$tag" = PARTUUID ]; then
+	[ -f "$T/fixtures/blkid.$base.partuuid" ] && cat "$T/fixtures/blkid.$base.partuuid"
+else
+	[ -f "$T/fixtures/blkid.$base" ] && cat "$T/fixtures/blkid.$base"
+fi
 exit 0

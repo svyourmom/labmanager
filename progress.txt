@@ -350,3 +350,51 @@ verification output, and any environment deviations.
   only), so the in-flight-lease fixture uses the real VerifyLease path.
 - Gates: gofmt + go vet + go test -race (all 6 packages incl. new
   internal/wol) + shellcheck — all green on the first full run.
+
+## 2026-12-07 — US-008: UEFI NVRAM & Windows Dirty-Bit Guardrails (local run)
+- Continued solo (local orchestrator) mode per the user's standing choice.
+- task_ntfs_guard (worker/rootfs/init, after probe_fstypes, before any
+  geometry dump or stream): for every partition whose probed fstype is ntfs,
+  run 'ntfsfix -n' (no-action, read-only). Fail closed with a descriptive,
+  operator-actionable error when the output reports dirty/hibernated
+  (grep -iE 'dirty|hibernat'), when ntfsfix exits non-zero without such
+  output (state undeterminable — never guess), or when an NTFS partition is
+  present but ntfsfix is not bundled. Clean volumes and NTFS-free disks
+  proceed unchanged. Plumbing's abort_reported "capture failed" stays
+  generic; the descriptive text goes to the worker log.
+- task_efi_boot_entries (end of task_deploy, after all blobs restored):
+  skipped on non-UEFI nodes (LABM_EFI_DIR=/sys/firmware/efi absent); locates
+  the restored ESP (first vfat partition via blkid), snapshots 'efibootmgr
+  -v', and verifies some NVRAM entry references the ESP's PARTUUID
+  (case-insensitive). When none does (NVRAM wiped or pointing at a stale ESP
+  UUID), recreates known vendor entries with 'efibootmgr --create --disk
+  <target> --part <esp> --label <label> --loader <path> --unicode' for
+  Windows Boot Manager, Fedora, ubuntu, and the removable-fallback
+  BOOTX64.EFI; existing entries are left untouched. DELIBERATELY NON-FATAL
+  (SPEC §9): the payload is digest-intact, so any failure here is a logged
+  WARNING and DEPLOY still reports success — worst case is the firmware boot
+  menu, not a corrupted image.
+- enumerate_partitions now also records PART_NUM_<i> (kernel partition
+  number parsed from the by-id suffix) so efibootmgr --part gets the right
+  number. CONFIG gained LABM_EFI_DIR (default /sys/firmware/efi).
+- Harness: blkid stub extended to serve -s PARTUUID from
+  fixtures/blkid.<base>.partuuid (additive; -s TYPE path unchanged, log now
+  carries tag= — no existing case asserted the old format); new ntfsfix stub
+  (fixture output / .fail marker, logs NTFSFIX dev=... noaction=...) and
+  efibootmgr stub (fixture 'efibootmgr.v' NVRAM dump, logs every create with
+  disk/part/label/loader, .fail marker). new_case exports LABM_EFI_DIR
+  (non-UEFI by default). Six new cases: capture_ntfs_dirty (aborts before
+  SFDISK_DUMP/STREAM/PARTCLONE with descriptive error + complete(false)),
+  capture_ntfs_clean (proceeds, saves ntfs blob), capture_ntfs_cannot_determine
+  (undeterminable → fail closed), deploy_uefi_nvram_restore (stale ESP UUID →
+  recreates Windows + fallback entries against part 1, deploy still
+  succeeds), deploy_uefi_nvram_verified (NVRAM already references ESP →
+  no --create), deploy_bios_skip_nvram (no EFI dir → step skipped, NVRAM
+  untouched). 17 cases / 112 assertions, all green.
+- Gates: worker check/test/check-rootfs + root make check all pass.
+  worker/SPEC.md updated additively: §3 LABM_EFI_DIR, §7 step 3 (NTFS guard,
+  renumbered), §8 step 7 (NVRAM guard, non-fatal), §9 rows for both.
+- Notes: blkid PARTUUID vs efibootmgr GUID format matching and real-firmware
+  NVRAM behavior need real-hardware validation (US-011/QEMU-guest era); the
+  recreate-all-vendors approach is best-effort bootability recovery,
+  OS-targeted entry selection is future work.

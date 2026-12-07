@@ -1,0 +1,61 @@
+#!/bin/sh
+# Stub efibootmgr for the labmanager worker harness (US-008).
+#
+# Modes:
+#   efibootmgr -v            → print fixtures/efibootmgr.v (the NVRAM dump);
+#                               absent fixture → print an empty NVRAM.
+#   efibootmgr --create ...  → log the create request; fixtures/efibootmgr.fail
+#                               → exit 1 (recreation fails).
+# Every call appends one line to $LABM_TEST_DIR/log/efibootmgr.log.
+
+T="${LABM_TEST_DIR:?LABM_TEST_DIR not set}"
+LOG="$T/log/efibootmgr.log"
+
+mode=unknown
+case "$1" in
+-v) mode=verbose ;;
+--create) mode=create ;;
+esac
+
+if [ "$mode" = verbose ]; then
+	printf 'EFIBOOTMGR mode=verbose\n' >> "$LOG"
+	[ -f "$T/fixtures/efibootmgr.v" ] && cat "$T/fixtures/efibootmgr.v"
+	exit 0
+fi
+
+if [ "$mode" = create ]; then
+	disk=
+	part=
+	label=
+	loader=
+	shift
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--disk)
+			disk="$2"
+			shift
+			;;
+		--part)
+			part="$2"
+			shift
+			;;
+		--label)
+			label="$2"
+			shift
+			;;
+		--loader)
+			loader="$2"
+			shift
+			;;
+		*) : ;; # --unicode and friends carry no value
+		esac
+		shift
+	done
+	printf 'EFIBOOTMGR mode=create disk=%s part=%s label=%s loader=%s\n' \
+		"$disk" "$part" "$label" "$loader" >> "$LOG"
+	[ -f "$T/fixtures/efibootmgr.fail" ] && exit 1
+	exit 0
+fi
+
+printf 'EFIBOOTMGR mode=unknown args=%s\n' "$*" >> "$LOG"
+exit 1

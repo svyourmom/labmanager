@@ -1,0 +1,36 @@
+#!/bin/sh
+# Stub ntfsfix for the labmanager worker harness (US-008).
+#
+# Invoked as: ntfsfix -n DEV   (no-action / check-only; writes nothing).
+# Appends one line to $LABM_TEST_DIR/log/ntfsfix.log.
+#
+# Fixture protocol:
+#   fixtures/ntfsfix.<basename>       → volume-state text printed to stdout
+#                                        (e.g. "Volume is dirty." or a clean msg)
+#   fixtures/ntfsfix.<basename>.fail  → exit 1 (state cannot be determined)
+# Absent fixture → a clean-volume message, exit 0.
+
+T="${LABM_TEST_DIR:?LABM_TEST_DIR not set}"
+dev=
+noaction=no
+
+for a in "$@"; do
+	case "$a" in
+	-n | --no-action) noaction=yes ;;
+	-*) : ;; # other flags carry no value here
+	*) dev="$a" ;;
+	esac
+done
+
+base=$(basename "$dev")
+printf 'NTFSFIX dev=%s noaction=%s\n' "$base" "$noaction" >> "$T/log/ntfsfix.log"
+
+if [ -f "$T/fixtures/ntfsfix.$base.fail" ]; then
+	exit 1
+fi
+if [ -f "$T/fixtures/ntfsfix.$base" ]; then
+	cat "$T/fixtures/ntfsfix.$base"
+	exit 0
+fi
+printf 'NTFS volume is clean.\n'
+exit 0

@@ -132,7 +132,7 @@
         "During DEPLOY on UEFI systems, run efibootmgr to verify and restore vendor boot entries (Windows Boot Manager, Linux EFI loaders) pointing to the restored ESP UUID.",
         "Unit and fixture tests verify dirty NTFS rejection and efibootmgr command generation."
       ],
-      "passes": false
+      "passes": true
     },
     {
       "id": "US-009",

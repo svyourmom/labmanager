@@ -49,6 +49,9 @@ new_case() {
 	export LABM_SCRATCH_DIR="$DIR/scratch"
 	export LABM_SYSFS_NET="$DIR/sysfs"
 	export LABM_IFACE=eth0
+	# US-008: UEFI firmware dir. Defaults to a non-existent path (non-UEFI);
+	# UEFI cases create it to simulate an EFI-booted node.
+	export LABM_EFI_DIR="$DIR/sysfs/firmware/efi"
 	write_cmdline full
 }
 
@@ -235,6 +238,75 @@ case_unknown_fstype() {
 	assert_nogrep 'PARTCLONE' "$LOGD/partclone.log" "must not save with unknown fstype"
 }
 
+# --- US-008: NTFS dirty-bit capture guardrail -------------------------------
+
+case_capture_ntfs_dirty() {
+	new_case capture_ntfs_dirty
+	make_devices full
+	write_verify_capture
+	printf 'ntfs\n' > "$FX/blkid.vda1"
+	printf 'ext4\n' > "$FX/blkid.vda2"
+	# vda1 is an NTFS volume flagged dirty → capture must abort first.
+	printf 'Checking NTFS volume...\nVolume is dirty. Please run chkdsk.\n' > "$FX/ntfsfix.vda1"
+	printf 'label: gpt\nunit: sectors\nfirst-lba: 34\n' > "$FX/sfdisk.dump"
+
+	run_init
+
+	assert_exit0_reboot
+	assert_grep 'NTFSFIX dev=vda1 noaction=yes' "$LOGD/ntfsfix.log" \
+		"ntfsfix -n not run on the NTFS partition"
+	assert_grep 'dirty or hibernated' "$LOGD/init.out" \
+		"descriptive dirty-NTFS error missing"
+	assert_grep 'COMPLETE .*"success":false' "$LOGD/curl.log" "complete(false) missing"
+	assert_nogrep 'SFDISK_DUMP' "$LOGD/sfdisk.log" \
+		"must fail closed before dumping geometry"
+	assert_nogrep 'STREAM' "$LOGD/curl.log" "must abort before any stream"
+	assert_nogrep 'PARTCLONE' "$LOGD/partclone.log" \
+		"must not save with a dirty NTFS volume"
+}
+
+case_capture_ntfs_clean() {
+	new_case capture_ntfs_clean
+	make_devices full
+	write_verify_capture
+	printf 'ntfs\n' > "$FX/blkid.vda1"
+	printf 'ext4\n' > "$FX/blkid.vda2"
+	printf 'NTFS volume is clean.\n' > "$FX/ntfsfix.vda1"
+	printf 'label: gpt\nunit: sectors\nfirst-lba: 34\n' > "$FX/sfdisk.dump"
+	dd if=/dev/urandom of="$FX/pc.save.bytes" bs=256 count=1 2>/dev/null
+
+	run_init
+
+	assert_exit0_reboot
+	assert_grep 'NTFSFIX dev=vda1 noaction=yes' "$LOGD/ntfsfix.log" \
+		"ntfsfix -n not run on the NTFS partition"
+	assert_grep 'is clean' "$LOGD/init.out" "clean NTFS not logged"
+	assert_grep 'PARTCLONE mode=save fs=ntfs' "$LOGD/partclone.log" \
+		"clean NTFS partition not saved"
+	assert_grep 'COMPLETE .*"success":true' "$LOGD/curl.log" \
+		"clean NTFS should capture successfully"
+}
+
+case_capture_ntfs_cannot_determine() {
+	new_case capture_ntfs_cannot_determine
+	make_devices full
+	write_verify_capture
+	printf 'ntfs\n' > "$FX/blkid.vda1"
+	printf 'ext4\n' > "$FX/blkid.vda2"
+	# ntfsfix exits non-zero with no usable output → state unknown → fail closed.
+	: > "$FX/ntfsfix.vda1.fail"
+
+	run_init
+
+	assert_exit0_reboot
+	assert_grep 'could not determine' "$LOGD/init.out" \
+		"descriptive cannot-determine error missing"
+	assert_grep 'COMPLETE .*"success":false' "$LOGD/curl.log" "complete(false) missing"
+	assert_nogrep 'STREAM' "$LOGD/curl.log" "must abort before any stream"
+	assert_nogrep 'PARTCLONE' "$LOGD/partclone.log" \
+		"must not save when NTFS state is unknown"
+}
+
 # ---------------------------------------------------------------- deploy
 
 # stage_deploy_artifacts — plaintext blobs + zstd-compressed GET fixtures +
@@ -312,6 +384,74 @@ case_deploy_digest_mismatch() {
 	assert_nogrep 'PARTCLONE' "$LOGD/partclone.log" \
 		"must not restore before all digests verify"
 	assert_grep 'COMPLETE .*"success":false' "$LOGD/curl.log" "complete(false) missing"
+}
+
+# --- US-008: UEFI NVRAM boot-entry guardrail --------------------------------
+
+case_deploy_uefi_nvram_restore() {
+	new_case deploy_uefi_nvram_restore
+	mkdir -p "$DIR/sysfs/firmware/efi" # UEFI-booted node
+	make_devices full
+	write_verify_deploy
+	stage_deploy_artifacts ""
+	# vda1 is the restored ESP (vfat) with a PARTUUID; vda2 is data.
+	printf 'vfat\n' > "$FX/blkid.vda1"
+	printf '1111ABCD-2222-3333-4444-555566667777\n' > "$FX/blkid.vda1.partuuid"
+	printf 'ext4\n' > "$FX/blkid.vda2"
+	# NVRAM has an entry, but it references a stale ESP UUID → must recreate.
+	printf 'BootCurrent: 0000\nTimeout: 0 seconds\nBootOrder: 0001\nBoot0001* Stale HD(0,GPT,deadbeef-0000-0000-0000-000000000000,0x1000,0x10000)/File(\\EFI\\old.efi)\n' >"$FX/efibootmgr.v"
+
+	run_init
+
+	assert_exit0_reboot
+	assert_grep 'restored ESP is partition 1' "$LOGD/init.out" "ESP not detected"
+	assert_grep 'EFIBOOTMGR mode=verbose' "$LOGD/efibootmgr.log" "efibootmgr -v not run"
+	# Vendor boot entries must be recreated against the restored ESP (part 1).
+	assert_grep 'EFIBOOTMGR mode=create .*part=1 .*label=Windows Boot Manager .*loader=/EFI/Microsoft/Boot/bootmgfw.efi' \
+		"$LOGD/efibootmgr.log" "Windows Boot Manager not recreated"
+	assert_grep 'EFIBOOTMGR mode=create .*part=1 .*label=linux-fallback .*loader=/EFI/BOOT/BOOTX64.EFI' \
+		"$LOGD/efibootmgr.log" "removable-fallback entry not recreated"
+	assert_grep 'COMPLETE .*"success":true' "$LOGD/curl.log" \
+		"deploy must still succeed (NVRAM step is non-fatal)"
+}
+
+case_deploy_uefi_nvram_verified() {
+	new_case deploy_uefi_nvram_verified
+	mkdir -p "$DIR/sysfs/firmware/efi" # UEFI-booted node
+	make_devices full
+	write_verify_deploy
+	stage_deploy_artifacts ""
+	printf 'vfat\n' > "$FX/blkid.vda1"
+	printf 'AAAA1111-BBBB-2222-CCCC-DDDDEEEEFFFF\n' > "$FX/blkid.vda1.partuuid"
+	printf 'ext4\n' > "$FX/blkid.vda2"
+	# NVRAM already references the restored ESP (case-insensitive match).
+	printf 'BootCurrent: 0000\nBoot0000* Windows Boot Manager HD(1,GPT,aaaa1111-bbbb-2222-cccc-ddddeeeeffff,0x800,0x100000)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)\n' >"$FX/efibootmgr.v"
+
+	run_init
+
+	assert_exit0_reboot
+	assert_grep 'verified' "$LOGD/init.out" "NVRAM not verified against the restored ESP"
+	assert_nogrep 'mode=create' "$LOGD/efibootmgr.log" \
+		"must not recreate entries when NVRAM already references the ESP"
+	assert_grep 'COMPLETE .*"success":true' "$LOGD/curl.log" "deploy should succeed"
+}
+
+case_deploy_bios_skip_nvram() {
+	new_case deploy_bios_skip_nvram
+	# LABM_EFI_DIR points at a non-existent path → non-UEFI (BIOS) node.
+	make_devices full
+	write_verify_deploy
+	stage_deploy_artifacts ""
+	printf 'ext4\n' > "$FX/blkid.vda1"
+	printf 'ext4\n' > "$FX/blkid.vda2"
+
+	run_init
+
+	assert_exit0_reboot
+	assert_grep 'not a UEFI node' "$LOGD/init.out" "non-UEFI skip not logged"
+	assert_nogrep 'EFIBOOTMGR' "$LOGD/efibootmgr.log" \
+		"must not touch NVRAM on a BIOS node"
+	assert_grep 'COMPLETE .*"success":true' "$LOGD/curl.log" "deploy should succeed"
 }
 
 # ---------------------------------------------------------------- plumbing
@@ -392,7 +532,9 @@ case_iface_autodetect() {
 # ---------------------------------------------------------------- runner
 
 for c in capture_happy stream_rejected zero_partitions unknown_fstype \
+	capture_ntfs_dirty capture_ntfs_clean capture_ntfs_cannot_determine \
 	deploy_happy deploy_digest_mismatch \
+	deploy_uefi_nvram_restore deploy_uefi_nvram_verified deploy_bios_skip_nvram \
 	verify_forbidden target_disk_missing missing_kernel_args \
 	dhcp_failure iface_autodetect; do
 	before=$FAIL

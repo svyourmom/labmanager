@@ -5,12 +5,13 @@
 > ⚠️ **Pre-alpha — this project is NOT usable yet.** labmanager is being built
 > in the open, one user story at a time, against a public backlog. Most of
 > the feature list below is still aspirational. Current progress:
-> **7 / 12 stories complete** (the internal state store, the fail-closed
+> **8 / 12 stories complete** (the internal state store, the fail-closed
 > iPXE boot endpoint, the one-shot lease verify/complete API, the
 > revision storage engine with manifest checksums, the ephemeral
-> BusyBox initramfs worker, the `labmanagerctl` operator CLI, and
-> atomic WoL-backed lab switching — nothing user-facing works
-> end-to-end yet). Track progress via the
+> BusyBox initramfs worker, the `labmanagerctl` operator CLI, atomic
+> WoL-backed lab switching, and the UEFI NVRAM + Windows dirty-bit
+> capture/deploy guardrails — nothing user-facing works end-to-end
+> yet). Track progress via the
 > [story issues](https://github.com/svyourmom/labmanager/issues?q=label%3Astory).
 
 Bare-metal lab state manager: snapshot and restore per-node disk images across a
@@ -33,7 +34,7 @@ manual flash-drive provisioning.
 | Ephemeral BusyBox initramfs worker (capture/deploy) | US-005 | ✅ ready *(fixture-verified; real-tool bundling lands with US-011)* |
 | `labmanagerctl` CLI (register, capture, deploy, rollback, status) | US-006 | ✅ ready *(admin API + CLI; local-run, no delegation)* |
 | Wake-on-LAN lab group switching | US-007 | ✅ ready *(atomic switch + WoL broadcast)* |
-| UEFI NVRAM + Windows dirty-bit guardrails | US-008 | 📋 planned |
+| UEFI NVRAM + Windows dirty-bit guardrails | US-008 | ✅ ready *(NTFS dirty-bit capture guard + efibootmgr NVRAM restore; fixture-verified)* |
 | Offline image injection (`labmanagerctl inject`) | US-009 | 📋 planned |
 | 4 MiB fixed-chunk delta sync (`zstd --patch-from`) | US-010 | 📋 planned |
 | Embedded TFTP server + single-container packaging | US-011 | 📋 planned |
