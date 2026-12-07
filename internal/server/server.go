@@ -41,8 +41,8 @@ type Server struct {
 	srv          *http.Server
 	store        nodeStore
 	imagingStore *imaging.Store
-	serverURL    string   // public base URL advertised to workers; falls back to the request Host when empty
-	adminToken   string   // bearer token for /api/v1/admin; empty disables the admin API (fail-closed)
+	serverURL    string // public base URL advertised to workers; falls back to the request Host when empty
+	adminToken   string // bearer token for /api/v1/admin; empty disables the admin API (fail-closed)
 }
 
 // New creates a new Server backed by the given store. serverURL is the base

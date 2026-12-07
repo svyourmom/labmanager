@@ -1,13 +1,13 @@
 # labmanager — build process.
 #
-# Per-story gates:   make check          (vet + test + shellcheck)
+# Per-story gates:   make check          (fmt + vet + test + shellcheck)
 # Milestone gates:   make lint && make test-e2e-pxe && make docker
 #
 # See PRD.json -> verification and PROMPT.md for the execution contract.
 
 GO ?= go
 
-.PHONY: all setup build vet test shellcheck check lint test-e2e-pxe docker clean
+.PHONY: all setup build fmt vet test shellcheck check lint test-e2e-pxe docker clean
 
 all: build
 
@@ -18,6 +18,10 @@ build: ## Build labmanagerd + labmanagerctl into bin/
 	@mkdir -p bin
 	$(GO) build -o bin/labmanagerd ./cmd/labmanagerd
 	$(GO) build -o bin/labmanagerctl ./cmd/labmanagerctl
+
+fmt: ## Fail if any Go file is not gofmt-clean (matches the CI fmt gate)
+	@unformatted=$$(gofmt -l . 2>/dev/null); \
+	if [ -n "$$unformatted" ]; then echo "Not gofmt'd:"; echo "$$unformatted"; exit 1; fi
 
 vet: ## Static analysis: go vet ./...
 	$(GO) vet ./...
@@ -30,7 +34,7 @@ shellcheck: ## Lint all shell files (worker init, scripts)
 	@files=$$(find worker scripts -type f \( -name '*.sh' -o -name 'init' \) 2>/dev/null || true); \
 	if [ -z "$$files" ]; then echo "no shell files found — nothing to check"; else shellcheck $$files; fi
 
-check: vet test shellcheck ## Per-story backpressure gates (all must exit 0)
+check: fmt vet test shellcheck ## Per-story backpressure gates (all must exit 0)
 
 lint: ## Milestone gate: golangci-lint
 	golangci-lint run ./...
