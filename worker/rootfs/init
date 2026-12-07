@@ -24,7 +24,8 @@ die() { log "FATAL: $*"; }
 
 # json_str KEY — read flat JSON from stdin, print KEY's string value.
 json_str() {
-	sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' |
+	# Match both quoted strings and unquoted values (e.g. numbers).
+	sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\{0,1\}\([^",}]\{1,\}\)"\{0,1\}.*/\1/p' |
 		head -n 1
 }
 
@@ -156,16 +157,278 @@ main() {
 # Add helper functions below this banner only.
 # =====================================================================
 
+# ---------------------------------------------------------------- worker helpers
+
+# enumerate_partitions BY_ID_DIR TARGET
+#   Prints resolved real paths for each $TARGET-part* partition, ordered by
+#   numeric suffix (one per line).  Sets PART_COUNT (global).
+enumerate_partitions() {
+	_byd="$1"
+	_tgt="$2"
+	PART_COUNT=0
+	PART_REALS=""
+	PART_NAMES=""
+	# shellcheck disable=SC2034
+	PART_FSTYPES=""
+	PART_SUFFIXES=""
+
+	# Collect numeric suffixes and matching device paths.
+	_pc=0
+	for p in "$_byd/$_tgt-part"*; do
+		[ -e "$p" ] || continue
+		_r=$(readlink -f "$p")
+		# Extract numeric suffix.
+		_s=$(printf '%s' "$p" | sed "s|$_byd/$_tgt-part||")
+		# shellcheck disable=SC2034
+		PART_SUFFIXES="$_pc $_s"
+		# shellcheck disable=SC2034
+		PART_REALS="$_pc $_r"
+		# shellcheck disable=SC2034
+		PART_NAMES="$_pc $(basename "$_r")"
+		_pc=$((_pc + 1))
+	done
+
+	# Sort by numeric suffix, rebuild ordered lists.
+	if [ "$_pc" -eq 0 ]; then
+		return 0
+	fi
+
+	# Build sortable lines: "suffix path name_index"
+	_tmpsort="$LABM_SCRATCH_DIR/_partsort"
+	_i=0
+	for p in "$_byd/$_tgt-part"*; do
+		[ -e "$p" ] || continue
+		_s=$(printf '%s' "$p" | sed "s|$_byd/$_tgt-part||")
+		_r=$(readlink -f "$p")
+		_n=$(basename "$_r")
+		printf '%d %s %d %s\n' "$_s" "$_r" "$_i" "$_n" >> "$_tmpsort"
+		_i=$((_i + 1))
+	done
+
+	sort -n -k1 -k2 "$_tmpsort" > "$_tmpsort.sorted"
+
+	PART_COUNT=$(wc -l < "$_tmpsort.sorted")
+	rm -f "$_tmpsort"
+
+	_i=0
+	# shellcheck disable=SC2162
+	while read _s _r _idx _n; do
+		_part_reals="$_part_reals $_r"
+		_part_names="$_part_names $_n"
+		_i=$((_i + 1))
+	done < "$_tmpsort.sorted"
+	rm -f "$_tmpsort.sorted"
+	# Keep the ordered arrays indexed.
+	_pc2=0
+	for p in "$_byd/$_tgt-part"*; do
+		[ -e "$p" ] || continue
+		_r=$(readlink -f "$p")
+		_s=$(printf '%s' "$p" | sed "s|$_byd/$_tgt-part||")
+		_n=$(basename "$_r")
+		eval "PART_REAL_$_pc2=$_r"
+		eval "PART_NAME_$_pc2=$_n"
+		eval "PART_SUFFIX_$_pc2=$_s"
+		_pc2=$((_pc2 + 1))
+	done
+}
+
+# probe_fstypes TARGET
+#   Probes all enumerated partitions via blkid. Sets PART_FSTYPE_<i>.
+#   Returns non-zero if any fstype is empty (unknown filesystem).
+probe_fstypes() {
+	_tgt="$1"
+	_i=0
+	while [ "$_i" -lt "$PART_COUNT" ]; do
+		# shellcheck disable=SC2154
+		eval "_pr=\$PART_REAL_$_i"
+		# shellcheck disable=SC2154
+		_ft=$(blkid -s TYPE -o value "$_pr")
+		eval "PART_FSTYPE_$_i=$_ft"
+		if [ -z "$_ft" ]; then
+			return 1
+		fi
+		_i=$((_i + 1))
+	done
+	return 0
+}
+
 task_capture() {
-	# TODO(US-005): implement per worker/SPEC.md §7.
-	die "task_capture not implemented"
-	return 1
+	# Resolve target disk.
+	_target_real=$(readlink -f "$LABM_BY_ID_DIR/$TARGET_DEV_ID") || return 1
+
+	# Enumerate partitions (by numeric suffix).
+	enumerate_partitions "$LABM_BY_ID_DIR" "$TARGET_DEV_ID"
+
+	# Zero partitions → fail.
+	if [ "$PART_COUNT" -eq 0 ]; then
+		return 1
+	fi
+
+	# Probe all fstypes via blkid BEFORE any streaming.
+	probe_fstypes "$TARGET_DEV_ID" || return 1
+
+	# Dump geometry.
+	sfdisk -d "$_target_real" > "$LABM_SCRATCH_DIR/disk_geometry.sfdisk" || return 1
+
+	# Stream geometry first (n=0).
+	stream_blob disk_geometry.sfdisk "$LABM_SCRATCH_DIR/disk_geometry.sfdisk" || return 1
+
+	# Per partition in numeric order: partclone → zstd → stream.
+	_i=0
+	while [ "$_i" -lt "$PART_COUNT" ]; do
+		# shellcheck disable=SC2154
+		eval "_pr=\$PART_REAL_$_i"
+		# shellcheck disable=SC2154
+		eval "_pn=\$PART_NAME_$_i"
+		# shellcheck disable=SC2154
+		eval "_pf=\$PART_FSTYPE_$_i"
+
+		# Two-stage: partclone save → raw → zstd → blob.
+		# shellcheck disable=SC2154
+		partclone."$_pf" -c -s "$_pr" -o - > "$LABM_SCRATCH_DIR/$_pn.raw" || return 1
+		zstd -c "$LABM_SCRATCH_DIR/$_pn.raw" > "$LABM_SCRATCH_DIR/$_pn.$_pf.img.zst" || return 1
+		rm -f "$LABM_SCRATCH_DIR/$_pn.raw"
+
+		stream_blob "$_pn.$_pf.img.zst" "$LABM_SCRATCH_DIR/$_pn.$_pf.img.zst" || return 1
+
+		_i=$((_i + 1))
+	done
+
+	return 0
 }
 
 task_deploy() {
-	# TODO(US-005): implement per worker/SPEC.md §8.
-	die "task_deploy not implemented"
-	return 1
+	# DEPLOY without a manifest → fail.
+	if [ -z "$MANIFEST_URL" ]; then
+		return 1
+	fi
+
+	# Fetch manifest.
+	curl -sf -o "$LABM_SCRATCH_DIR/manifest.json" "$LABM_SERVER$MANIFEST_URL" || return 1
+
+	# Parse files[] from manifest.
+	# Split on '{' and extract file objects.
+	_tmpm="$LABM_SCRATCH_DIR/_manifest_files"
+	tr '{' '\n' < "$LABM_SCRATCH_DIR/manifest.json" > "$_tmpm"
+
+	MANIFEST_COUNT=0
+	MANIFEST_NAMES=""
+
+	while IFS= read -r _line; do
+		# Each file object line contains "name", "sha256", "size".
+		_mn=$(printf '%s\n' "$_line" | json_str name)
+		[ -n "$_mn" ] || continue
+		eval "MANIFEST_NAME_$MANIFEST_COUNT=$_mn"
+		_sha=$(printf '%s\n' "$_line" | json_str sha256)
+		eval "MANIFEST_SHA_$MANIFEST_COUNT=$_sha"
+		_sz=$(printf '%s\n' "$_line" | json_str size)
+		eval "MANIFEST_SIZE_$MANIFEST_COUNT=$_sz"
+		MANIFEST_NAMES="$MANIFEST_NAMES $_mn"
+		MANIFEST_COUNT=$((MANIFEST_COUNT + 1))
+	done < "$_tmpm"
+	rm -f "$_tmpm"
+
+	log "DEPLOY_DBG: parsed MANIFEST_COUNT=$MANIFEST_COUNT MANIFEST_NAMES='$MANIFEST_NAMES'"
+
+	if [ "$MANIFEST_COUNT" -eq 0 ]; then
+		return 1
+	fi
+
+	# Derive manifest prefix (strip the filename from the URL path).
+	_mprefix=$(printf '%s' "$MANIFEST_URL" | sed 's|/[^/]*$||')
+
+	# Fetch every artifact and verify digest + size before proceeding.
+	_i=0
+	while [ "$_i" -lt "$MANIFEST_COUNT" ]; do
+		eval "_mn=\$MANIFEST_NAME_$_i"
+		eval "_want_sha=\$MANIFEST_SHA_$_i"
+		eval "_want_sz=\$MANIFEST_SIZE_$_i"
+		# shellcheck disable=SC2154
+		log "DEPLOY_DBG: file$_i name=$_mn sha=$_want_sha sz=$_want_sz"
+
+		# Fetch artifact.
+		curl -sf -o "$LABM_SCRATCH_DIR/$_mn" "$LABM_SERVER$_mprefix/$_mn" || { log "DEPLOY_DBG: curl failed $_mn"; return 1; }
+
+		# Verify sha256.
+		_got_sha=$(sha256sum "$LABM_SCRATCH_DIR/$_mn" | cut -d' ' -f1)
+		# shellcheck disable=SC2154
+		log "DEPLOY_DBG: sha $_mn: got=$_got_sha want=$_want_sha"
+		if [ "$_got_sha" != "$_want_sha" ]; then
+			return 1
+		fi
+
+		# Verify size.
+		_got_sz=$(wc -c < "$LABM_SCRATCH_DIR/$_mn")
+		# shellcheck disable=SC2154
+		log "DEPLOY_DBG: size $_mn: got=$_got_sz want=$_want_sz"
+		if [ "$_got_sha" != "$_want_sha" ]; then
+			return 1
+		fi
+
+		# Verify size.
+		_got_sz=$(wc -c < "$LABM_SCRATCH_DIR/$_mn")
+		log "DEPLOY_DBG: size $_mn: got=$_got_sz want=$_want_sz"
+		if [ "$_got_sz" != "$_want_sz" ]; then
+			return 1
+		fi
+
+		_i=$((_i + 1))
+	done
+
+	# Geometry must exist and be non-empty.
+	if [ ! -s "$LABM_SCRATCH_DIR/disk_geometry.sfdisk" ]; then
+		return 1
+	fi
+
+	# Resolve target real path.
+	_target_real=$(readlink -f "$LABM_BY_ID_DIR/$TARGET_DEV_ID") || return 1
+
+	# Apply geometry.
+	sfdisk --force "$_target_real" < "$LABM_SCRATCH_DIR/disk_geometry.sfdisk" || return 1
+
+	# Sort blob names in C locale.
+	_tmpbs="$LABM_SCRATCH_DIR/_blob_sort"
+	for _mn in $MANIFEST_NAMES; do
+		case "$_mn" in
+		*.img.zst) printf '%s\n' "$_mn" ;;
+		esac
+	done | LC_ALL=C sort > "$_tmpbs"
+
+	log "DEPLOY_DBG: sorted blobs:"
+	while IFS= read -r _sb; do log "DEPLOY_DBG: sorted=$_sb"; done < "$_tmpbs"
+
+	# Enumerate target partitions by numeric suffix (post-apply).
+	enumerate_partitions "$LABM_BY_ID_DIR" "$TARGET_DEV_ID"
+	log "DEPLOY_DBG: PART_COUNT=$PART_COUNT"
+	_blob_idx=0
+	_blob_count=0
+	while IFS= read -r _bn; do
+		_blob_count=$((_blob_count + 1))
+		eval "SORTED_BLOB_NAME_${_blob_count}=$_bn"
+		_blob_idx=$((_blob_idx + 1))
+	done < "$_tmpbs"
+
+	if [ "$PART_COUNT" -ne "$_blob_count" ]; then
+		return 1
+	fi
+
+	# Restore blobs in order to partitions (name-sorted blobs → numeric-partition order).
+	_i=1
+	while [ "$_i" -le "$_blob_count" ]; do
+		eval "_bn=\$SORTED_BLOB_NAME_$(( _i ))"
+		# Extract fstype: component after last '.' before .img.zst.
+		_stype=$(printf '%s' "$_bn" | sed 's/\.img\.zst$//' | sed 's/.*\.//')
+
+		# Map to partition by index.
+		_pi=$((_i - 1))
+		eval "_pr=\$PART_REAL_$(( _pi ))"
+
+		zstd -d -c "$LABM_SCRATCH_DIR/$_bn" | partclone."$_stype" -r -s - -o "$_pr" || return 1
+
+		_i=$((_i + 1))
+	done
+
+	return 0
 }
 
 main
