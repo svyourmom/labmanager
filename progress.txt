@@ -227,3 +227,50 @@ verification output, and any environment deviations.
   shellcheck clean; make -C worker check-rootfs builds worker.cpio.gz
   (contains init). PROMPT.md per-story gates now include
   `make -C worker check test check-rootfs` when worker/ is modified.
+
+## 2026-12-07 — US-005: Ephemeral BusyBox Initramfs Worker (merged)
+- Hybrid delivery: scaffold+contract+harness by orchestrator (a8e84e9),
+  task_capture/task_deploy by the delegated worker (1cbf9ce), review-fix
+  round (89a5782). Merged ff to main; all gates green on main:
+  worker check/test (75 assertions, 11/11 cases)/check-rootfs, root
+  vet/test/shellcheck.
+- Worker implementation is faithful to SPEC §7/§8: numeric-suffix
+  partition enumeration, blkid probe-all-before-streaming, two-stage
+  capture (see deviation below), geometry-first stream order, deploy
+  verify-everything-before-any-write, LC_ALL=C blob sort mapped to
+  numerically-ordered partitions with count-mismatch fail-closed.
+- Review round removed: dead collection pass in enumerate_partitions
+  (vars overwritten, never appended, never read), DEPLOY_DBG debug
+  logging, a duplicated "Verify size" block whose first copy re-checked
+  sha256 instead of size, unused _blob_idx; consolidated SC2154
+  suppressions into documented function-level directives (PART_* globals
+  are eval-assigned; POSIX sh has no arrays). Hardened: temp files are
+  rm'd up front (old code appended without truncating), eval assignments
+  quoted, read uses -r.
+- Ratified deviation (worker's only plumbing edit): json_str now matches
+  unquoted JSON values too — the manifest "size" field is a bare number
+  and the SPEC §6 parsing recipe said to use json_str for it. The recipe
+  gap was the orchestrator's; SPEC §6 updated. Lesson: contract gaps
+  surface fastest in review, not in prompts.
+- The harness earned its keep: the worker's first deploy pass failed on
+  a greedy-sed fstype extraction (s/.*\./ grabbed "zst" instead of "ext4"
+  because .*\. matched to the LAST dot before the suffix strip ran in the
+  wrong order) — deploy_happy caught it immediately because partclone.zst
+  doesn't exist. Fixed to strip .img.zst first, then take the last
+  component.
+- AC notes: AC3's literal `partclone | zstd` pipe is implemented as the
+  documented two-stage form (busybox ash has no pipefail; a masked
+  partclone failure would promote a truncated image whose digest matches
+  the truncated bytes — silent corruption). Byte-identical output, same
+  names/digests, every stage status-checked. AC6 is satisfied
+  fixture-based: the container has no /dev/loop* and no QEMU, so the
+  harness stubs every external tool (curl/udhcpc/sfdisk/blkid/reboot/
+  partclone.*) and runs init under busybox ash (/bin/sh here IS busybox,
+  so fidelity is total). Real-hardware and QEMU-guest verification
+  remains for US-006+ e2e work.
+- Packaging gaps for US-011: worker.cpio.gz currently contains only
+  init — the image must bundle real sfdisk (util-linux), partclone.*,
+  zstd, and curl; and after `sfdisk --force` the kernel may need a
+  partition-table re-read (partprobe/blockdev) before new -part* nodes
+  appear. The fixture harness uses stable by-id entries, so this is
+  invisible until real hardware.

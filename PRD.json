@@ -96,7 +96,7 @@
         "shellcheck passes with zero warnings and make -C worker check-rootfs builds worker.cpio.gz cleanly.",
         "Verification is fixture/QEMU-based in the dev environment (no bare-metal hardware required): mock worker execution against loopback devices or a QEMU guest."
       ],
-      "passes": false
+      "passes": true
     },
     {
       "id": "US-006",
