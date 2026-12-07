@@ -120,7 +120,7 @@
         "When --wake is enabled, broadcast 102-byte UDP Wake-on-LAN magic packets (6x 0xFF + 16x target MAC, preferring wol_mac when configured) to 255.255.255.255:9.",
         "Unit tests inspect emitted raw WoL frames and verify multi-node transactional lease creation."
       ],
-      "passes": false
+      "passes": true
     },
     {
       "id": "US-008",

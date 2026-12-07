@@ -309,3 +309,44 @@ verification output, and any environment deviations.
 - Gates: go vet, go test -race (all 5 packages), shellcheck — all green.
   End-to-end smoke: labmanagerd (:memory:, admin token) + labmanagerctl
   lab/node/capture/status against a live listener, text + JSON output.
+
+## 2026-12-07 — US-007: Lab Group Switch & WoL Orchestration (merged, local run)
+- Continued the solo (local orchestrator) mode the user chose at US-006.
+- store.SwitchLab (internal/store/switch.go): one transaction per switch —
+  expire every PENDING lease of the lab's member nodes, arm each node with
+  a fresh PENDING DEPLOY lease at its latest *valid* revision
+  (sha256_manifest != ''; empty means the US-004 promotion never completed),
+  and flip nodes to ARMED_DEPLOY. Fail-closed: any node without a valid
+  revision (or an empty/unknown lab) rolls the whole switch back, naming
+  the offender. Scope note (documented sharp edge): CONSUMED leases —
+  tasks in flight on a worker — are deliberately untouched; a running
+  worker never has its lease yanked mid-task.
+- internal/wol: pure MagicPacket builder (6x 0xFF + 16x MAC = 102 bytes),
+  MAC parsing deliberately consistent with store.NormalizeMAC (colon /
+  hyphen / Cisco-dot / bare hex, spaces tolerated as separators,
+  case-insensitive); UDPSender broadcasts to 255.255.255.255:9 with
+  SO_BROADCAST via SyscallConn (net.UDPConn has no SetBroadcast method —
+  learned the hard way). Sender is an interface so tests capture raw
+  frames instead of touching the network.
+- Server: POST /api/v1/admin/switch behind the US-006 admin auth. Wake is
+  refused fail-closed with 500 BEFORE any mutation when no WoL sender is
+  configured; per-node results (woken / wake_error, wol_mac preferred over
+  the primary MAC) ride along in the 200 response. Wake failures after
+  commit do not roll back the switch — DB state is the source of truth,
+  a node that never got its packet just stays off.
+- CLI: labmanagerctl switch <lab_id> [--wake] [--ttl 30m], text table +
+  --json; labmanagerd wires a real &wol.UDPSender{}.
+- Tests (AC3 coverage): store — multi-node transactional arm, rollback on
+  missing/empty-manifest revision (verifies earlier arms + expiries are
+  undone), CONSUMED-lease untouched, unknown/empty lab rejection; wol —
+  byte-for-byte frame layout, MAC-form equivalence, invalid-MAC rejection,
+  real UDP loopback round-trip; server — handler-level raw-frame inspection
+  via a recording sender (wol_mac preference asserted per packet), auth
+  fail-closed (503/401, store untouched), wake-without-sender refused
+  before mutation; CLI — full switch flow against the built binary +
+  ephemeral server (stale CAPTURE lease expired, incomplete revision
+  skipped, store state verified afterwards), wake-without-sender, unknown
+  lab. One test-side fix: SetLeaseState rejects CONSUMED (terminal states
+  only), so the in-flight-lease fixture uses the real VerifyLease path.
+- Gates: gofmt + go vet + go test -race (all 6 packages incl. new
+  internal/wol) + shellcheck — all green on the first full run.
