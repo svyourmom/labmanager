@@ -7,8 +7,9 @@
 > the feature list below is still aspirational. Current progress:
 > **4 / 12 stories complete** (the internal state store, the fail-closed
 > iPXE boot endpoint, the one-shot lease verify/complete API, and the
-> revision storage engine with manifest checksums — nothing user-facing
-> works end-to-end yet). Track progress via the
+> revision storage engine with manifest checksums; the ephemeral worker,
+> US-005, is actively in progress — nothing user-facing works end-to-end
+> yet). Track progress via the
 > [story issues](https://github.com/svyourmom/labmanager/issues?q=label%3Astory).
 
 Bare-metal lab state manager: snapshot and restore per-node disk images across a
@@ -28,7 +29,7 @@ manual flash-drive provisioning.
 | Fail-closed dynamic iPXE endpoint (`GET /boot/ipxe`) | US-002 | ✅ ready |
 | One-shot lease verify & task-complete API | US-003 | ✅ ready |
 | Revision storage engine + manifest checksums | US-004 | ✅ ready |
-| Ephemeral BusyBox initramfs worker (capture/deploy) | US-005 | 📋 planned |
+| Ephemeral BusyBox initramfs worker (capture/deploy) | US-005 | 🚧 wip *(contract + fixture harness landed; capture/deploy implementation in progress)* |
 | `labmanagerctl` CLI (register, capture, deploy, rollback, status) | US-006 | 📋 planned |
 | Wake-on-LAN lab group switching | US-007 | 📋 planned |
 | UEFI NVRAM + Windows dirty-bit guardrails | US-008 | 📋 planned |
