@@ -35,7 +35,7 @@ func main() {
 	}
 	defer s.Close()
 
-	// Open the imaging store for partition blob promotion.
+	// Open the imaging store for artifact blob promotion.
 	imgStore, err := imaging.New(*imagesDir)
 	if err != nil {
 		log.Fatalf("imaging store open: %v", err)

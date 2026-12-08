@@ -74,10 +74,10 @@
       "id": "US-004",
       "title": "Revision Storage Engine & Manifest Checksums",
       "priority": 4,
-      "description": "Implement internal/imaging storage manager persisting disk_geometry.sfdisk, compressed partition streams, and SHA-256 manifest.json under /var/lib/labmanager/images/labs/<lab_id>/<mac_clean>/rev_<seq>/.",
+      "description": "Implement internal/imaging storage manager persisting compressed whole-disk image streams and SHA-256 manifest.json under /var/lib/labmanager/images/labs/<lab_id>/<mac_clean>/rev_<seq>/.",
       "acceptance_criteria": [
         "Persist artifacts deterministically under /var/lib/labmanager/images/labs/<lab_id>/<mac_normalized>/rev_<seq>/ with atomic staging + rename semantics safe on NFS/SMB mounts.",
-        "Stream incoming partition blobs via POST /api/v1/images/stream while computing streaming SHA-256 digests and byte sizes.",
+        "Stream incoming artifact blobs via POST /api/v1/images/stream while computing streaming SHA-256 digests and byte sizes.",
         "Serve stored revision artifacts via GET /api/v1/images/{lab}/{mac}/{rev}/{file}.",
         "Abort and clean up partial staging directories if checksum validation fails or stream disconnects prematurely."
       ],
@@ -91,8 +91,8 @@
       "acceptance_criteria": [
         "worker/rootfs/init parses labmanager.server, labmanager.token, and labmanager.mac from /proc/cmdline and acquires DHCP via udhcpc.",
         "Worker calls POST /api/v1/tasks/verify and verifies /dev/disk/by-id/<target_dev_id> exists, aborting to /tasks/complete + reboot -f if missing.",
-        "CAPTURE mode dumps partition table via sfdisk -d and streams partitions through partclone.<fstype> | zstd -c to /api/v1/images/stream.",
-        "DEPLOY mode applies disk_geometry.sfdisk, streams zstd -d | partclone.<fstype> -r to target partitions, reports completion, and executes reboot -f.",
+        "CAPTURE mode clones the whole target disk: dd of the full block device through zstd -c is streamed as a single disk.img.zst artifact to /api/v1/images/stream (whole-disk model; partitions are never exposed as separate artifacts).",
+        "DEPLOY mode fetches the revision manifest, verifies disk.img.zst digest and size, writes the whole target disk via zstd -d | dd, reports completion, and executes reboot -f.",
         "shellcheck passes with zero warnings and make -C worker check-rootfs builds worker.cpio.gz cleanly.",
         "Verification is fixture/QEMU-based in the dev environment (no bare-metal hardware required): mock worker execution against loopback devices or a QEMU guest."
       ],
@@ -141,7 +141,7 @@
       "description": "Implement server-side Copy-on-Write / loopback image mounting and labmanagerctl inject to patch files into offline node snapshots and seal a new immutable revision.",
       "acceptance_criteria": [
         "Implement labmanagerctl inject --lab <lab_id> --mac <mac> --src <local_path> --dest <image_path>.",
-        "Clone latest revision into a staging workspace, mount target partition via loopback or qemu-nbd, copy file with target permissions, and unmount cleanly.",
+        "Clone latest revision into a staging workspace, mount the disk image via loopback or qemu-nbd, copy the file to --dest inside the mounted filesystem preserving the source file's permissions, and unmount cleanly.",
         "Recompute SHA-256 artifact checksums, write updated manifest.json, and commit sequential revision rev_<seq+1> in SQLite.",
         "Functional test injects a file into an ext4 partition image and verifies manifest hash integrity and revision increment.",
         "Dev-environment note: /dev/loop* and the nbd module may be unavailable; if so, run the functional test inside a QEMU guest or via a fixture-based harness and record the approach in progress.txt."
@@ -156,7 +156,7 @@
       "acceptance_criteria": [
         "Compute deterministic 4 MiB chunk SHA-256 hashes during capture and record chunk maps in manifest.json.",
         "Compare chunk manifests between revisions to compute changed 4 MiB segments and generate zstd --patch-from differential payloads.",
-        "Reconstruct updated partition blobs server-side or client-side without transferring unchanged chunks.",
+        "Reconstruct updated disk images server-side or client-side without transferring unchanged chunks.",
         "Benchmark test modifies 5% of a 100 MiB block image, confirms delta transfer size reduction, and verifies byte-for-byte SHA-256 equivalence."
       ],
       "passes": false

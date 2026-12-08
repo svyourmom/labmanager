@@ -182,8 +182,8 @@ func TestPromoteHappyPath(t *testing.T) {
 		mac = "de:ad:be:ef:00:01"
 		seq = 2
 	)
-	stageFile(t, s, tok, "sda1.img", []byte("partition-one"))
-	stageFile(t, s, tok, "sda2.img", []byte("partition-two-data"))
+	stageFile(t, s, tok, "sda1.img", []byte("blob-one"))
+	stageFile(t, s, tok, "sda2.img", []byte("blob-two-data"))
 
 	promo, err := s.Promote(tok, rev, lab, mac, seq)
 	if err != nil {
@@ -197,8 +197,8 @@ func TestPromoteHappyPath(t *testing.T) {
 
 	// Data files landed in the revision directory.
 	for name, want := range map[string]string{
-		"sda1.img": "partition-one",
-		"sda2.img": "partition-two-data",
+		"sda1.img": "blob-one",
+		"sda2.img": "blob-two-data",
 	} {
 		got, rerr := os.ReadFile(filepath.Join(revDir, name))
 		if rerr != nil || string(got) != want {

@@ -72,14 +72,14 @@ func verifyToken(t *testing.T, srv *Server, token string) map[string]any {
 	return resp
 }
 
-// streamPartition streams one partition blob for a token and returns the
+// streamArtifact streams one artifact blob for a token and returns the
 // response recorder.
-func streamPartition(t *testing.T, srv *Server, token, name string, data []byte) *httptest.ResponseRecorder {
+func streamArtifact(t *testing.T, srv *Server, token, name string, data []byte) *httptest.ResponseRecorder {
 	t.Helper()
 	sum := sha256.Sum256(data)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/images/stream", strings.NewReader(string(data)))
 	req.Header.Set("X-Lease-Token", token)
-	req.Header.Set("X-Partition-Name", name)
+	req.Header.Set("X-Artifact-Name", name)
 	req.Header.Set("X-SHA256", hex.EncodeToString(sum[:]))
 	req.Header.Set("X-Size", fmt.Sprint(len(data)))
 	rec := httptest.NewRecorder()
@@ -89,24 +89,21 @@ func streamPartition(t *testing.T, srv *Server, token, name string, data []byte)
 
 func TestCaptureFlowIntegration(t *testing.T) {
 	// The full CAPTURE lifecycle over the real HTTP surface:
-	// verify → stream two partitions → complete. Afterward the revision
-	// must exist on disk with its manifest, the revision row must carry
-	// the manifest digest, the node must be IDLE, and the manifest must
-	// never contain the lease token (it is served unauthenticated).
+	// verify → stream the whole-disk artifact → complete. Afterward the
+	// revision must exist on disk with its manifest, the revision row must
+	// carry the manifest digest, the node must be IDLE, and the manifest
+	// must never contain the lease token (it is served unauthenticated).
 	s, img, srv, lease := imgFixture(t, store.ModeCapture)
 
 	verifyToken(t, srv, lease.Token)
 
-	part1 := []byte("partition-one-image-data")
-	part2 := []byte("partition-two-image-data-extended")
-	for name, data := range map[string][]byte{"sda1.img": part1, "sda2.img": part2} {
-		rec := streamPartition(t, srv, lease.Token, name, data)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("stream %s status = %d, want 200 (body %q)", name, rec.Code, rec.Body.String())
-		}
+	diskImg := []byte("whole-disk-image-data")
+	rec := streamArtifact(t, srv, lease.Token, "disk.img.zst", diskImg)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stream disk.img.zst status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
 
-	rec := postJSON(t, srv, "/api/v1/tasks/complete", `{"token":"`+lease.Token+`","success":true}`)
+	rec = postJSON(t, srv, "/api/v1/tasks/complete", `{"token":"`+lease.Token+`","success":true}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("complete status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
@@ -135,14 +132,15 @@ func TestCaptureFlowIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RevisionDir: %v", err)
 	}
-	for name, want := range map[string][]byte{"sda1.img": part1, "sda2.img": part2} {
+	for name, want := range map[string][]byte{"disk.img.zst": diskImg} {
 		got, rerr := os.ReadFile(filepath.Join(revDir, name))
 		if rerr != nil || string(got) != string(want) {
 			t.Errorf("revision file %s = (%q, %v), want %q", name, got, rerr, want)
 		}
 	}
 
-	// The manifest is present, indexes both files, and carries no secret.
+	// The manifest is present, indexes the whole-disk artifact, and
+	// carries no secret.
 	m, err := imaging.ReadManifest(revDir)
 	if err != nil {
 		t.Fatalf("ReadManifest: %v", err)
@@ -150,8 +148,8 @@ func TestCaptureFlowIntegration(t *testing.T) {
 	if m.RevisionID != rev.ID || m.NodeMAC != imgMac || m.Seq != rev.Seq {
 		t.Errorf("manifest identity = %+v, want revision %+v", m, rev)
 	}
-	if len(m.Files) != 2 {
-		t.Errorf("manifest files = %d, want 2", len(m.Files))
+	if len(m.Files) != 1 {
+		t.Errorf("manifest files = %d, want 1", len(m.Files))
 	}
 	rawManifest, err := os.ReadFile(filepath.Join(revDir, imaging.ManifestFile))
 	if err != nil {
@@ -183,7 +181,7 @@ func TestStreamBeforeVerifyRejected(t *testing.T) {
 	// with the generic 403 and must leave the lease untouched.
 	s, _, srv, lease := imgFixture(t, store.ModeCapture)
 
-	rec := streamPartition(t, srv, lease.Token, "sda1.img", []byte("data"))
+	rec := streamArtifact(t, srv, lease.Token, "sda1.img", []byte("data"))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("stream with PENDING lease status = %d, want 403 (body %q)", rec.Code, rec.Body.String())
 	}
@@ -207,7 +205,7 @@ func TestStreamExpiredConsumedRejected(t *testing.T) {
 		t.Fatalf("expire lease: %v", err)
 	}
 
-	rec := streamPartition(t, srv, lease.Token, "sda1.img", []byte("data"))
+	rec := streamArtifact(t, srv, lease.Token, "sda1.img", []byte("data"))
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("stream with expired lease status = %d, want 403", rec.Code)
 	}
@@ -218,7 +216,7 @@ func TestStreamDeployTokenRejected(t *testing.T) {
 	_, _, srv, lease := imgFixture(t, store.ModeDeploy)
 	verifyToken(t, srv, lease.Token)
 
-	rec := streamPartition(t, srv, lease.Token, "sda1.img", []byte("data"))
+	rec := streamArtifact(t, srv, lease.Token, "sda1.img", []byte("data"))
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("stream with DEPLOY lease status = %d, want 403", rec.Code)
 	}
@@ -226,7 +224,7 @@ func TestStreamDeployTokenRejected(t *testing.T) {
 
 func TestCompleteCaptureWithoutStagingRejected(t *testing.T) {
 	// A capture of nothing is not a capture: complete succeeds only when
-	// at least one partition was staged, and the rejection mutates nothing.
+	// at least one artifact was staged, and the rejection mutates nothing.
 	s, _, srv, lease := imgFixture(t, store.ModeCapture)
 	verifyToken(t, srv, lease.Token)
 
@@ -250,7 +248,7 @@ func TestCompleteFailurePurgesStaging(t *testing.T) {
 	// A failed capture drops its staged blobs.
 	s, img, srv, lease := imgFixture(t, store.ModeCapture)
 	verifyToken(t, srv, lease.Token)
-	if rec := streamPartition(t, srv, lease.Token, "sda1.img", []byte("data")); rec.Code != http.StatusOK {
+	if rec := streamArtifact(t, srv, lease.Token, "sda1.img", []byte("data")); rec.Code != http.StatusOK {
 		t.Fatalf("stream status = %d, want 200", rec.Code)
 	}
 
@@ -295,7 +293,7 @@ func TestDeployArtifactServingViaVerifyURL(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(revDir, imaging.ManifestFile), manifestJSON, 0o644); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(revDir, "sda1.img"), []byte("deploy-blob"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(revDir, "disk.img.zst"), []byte("deploy-blob"), 0o644); err != nil {
 		t.Fatalf("write blob: %v", err)
 	}
 
@@ -322,8 +320,8 @@ func TestDeployArtifactServingViaVerifyURL(t *testing.T) {
 		t.Error("artifact response contains the lease token")
 	}
 
-	// The partition blob under the same prefix serves too.
-	blobURL := strings.TrimSuffix(url, "/"+imaging.ManifestFile) + "/sda1.img"
+	// The whole-disk artifact under the same prefix serves too.
+	blobURL := strings.TrimSuffix(url, "/"+imaging.ManifestFile) + "/disk.img.zst"
 	rec2 := httptest.NewRequest(http.MethodGet, blobURL, nil)
 	resRec2 := httptest.NewRecorder()
 	srv.ServeHTTP(resRec2, rec2)

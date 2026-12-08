@@ -8,7 +8,7 @@
 # GETs (bytes; optional get.<url-basename>.rc holds a non-zero exit code).
 #
 # Every call appends one line to $LABM_TEST_DIR/log/curl.log; stream bodies
-# are copied to log/stream-body-<n>-<partition>.bin for digest assertions.
+# are copied to log/stream-body-<n>-<artifact>.bin for digest assertions.
 
 T="${LABM_TEST_DIR:?LABM_TEST_DIR not set}"
 FX="$T/fixtures"
@@ -18,7 +18,7 @@ method=GET
 url=
 data=
 out=
-part=
+art=
 sum=
 size=
 lease=
@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do
 	-H)
 		case "$1" in
 		X-Lease-Token:*) lease=${1#X-Lease-Token:}; lease=${lease# } ;;
-		X-Partition-Name:*) part=${1#X-Partition-Name:}; part=${part# } ;;
+		X-Artifact-Name:*) art=${1#X-Artifact-Name:}; art=${art# } ;;
 		X-SHA256:*) sum=${1#X-SHA256:}; sum=${sum# } ;;
 		X-Size:*) size=${1#X-Size:}; size=${size# } ;;
 		esac
@@ -69,10 +69,10 @@ case "$url" in
 		n=0
 	fi
 	printf 'STREAM n=%s token=%s name=%s sha256=%s size=%s\n' \
-		"$n" "$lease" "$part" "$sum" "$size" >> "$LOG"
+		"$n" "$lease" "$art" "$sum" "$size" >> "$LOG"
 	body=${data#@}
 	if [ -n "$body" ] && [ -f "$body" ]; then
-		cp "$body" "$T/log/stream-body-$n-$part.bin"
+		cp "$body" "$T/log/stream-body-$n-$art.bin"
 	fi
 	respond stream
 	;;

@@ -1,5 +1,5 @@
 // Package imaging provides the file-system-based revision storage engine
-// for labmanager. Partition blobs arrive through the streaming HTTP API and
+// for labmanager. Artifact blobs arrive through the streaming HTTP API and
 // land in a per-task staging directory first; they are promoted into the
 // immutable revision tree only when the task completes successfully.
 //
@@ -37,7 +37,7 @@ const (
 	ManifestFile = "manifest.json"
 
 	// metaFile is the hidden per-task index inside a staging directory.
-	// It records one FileInfo entry per successfully streamed partition.
+	// It records one FileInfo entry per successfully streamed artifact.
 	metaFile = ".files.json"
 
 	// maxNameLen bounds path components derived from client input.
@@ -55,7 +55,7 @@ type Manifest struct {
 	Files      []FileInfo `json:"files"`
 }
 
-// FileInfo holds the name, digest and size of a single partition blob.
+// FileInfo holds the name, digest and size of a single artifact blob.
 type FileInfo struct {
 	Name   string `json:"name"`
 	SHA256 string `json:"sha256"`
@@ -141,7 +141,7 @@ func validToken(tok string) bool {
 // validName reports whether name is safe as a staging/revision file name:
 // a single path component, not hidden, not reserved. The reserved set
 // protects the revision index (manifest.json) and the staging meta file
-// from being overwritten by a staged partition blob.
+// from being overwritten by a staged artifact blob.
 func validName(name string) bool {
 	if name == "" || len(name) > maxNameLen {
 		return false
@@ -214,7 +214,7 @@ func (s *Store) RecordStream(token string, info FileInfo) error {
 		return fmt.Errorf("imaging: invalid token")
 	}
 	if !validName(info.Name) {
-		return fmt.Errorf("imaging: invalid partition name %q", info.Name)
+		return fmt.Errorf("imaging: invalid artifact name %q", info.Name)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -282,7 +282,7 @@ func (s *Store) readMetaLocked(token string) ([]FileInfo, error) {
 // PurgeStaging removes the entire staging directory for a token. It is a
 // no-op when the token has no staging area. Any stream failure (checksum
 // mismatch, premature disconnect, index error) purges the whole token:
-// the worker must re-stream every partition, which keeps the fail-closed
+// the worker must re-stream every artifact, which keeps the fail-closed
 // invariant simple — a revision is promoted only from a fully re-streamed
 // staging set.
 func (s *Store) PurgeStaging(token string) error {
@@ -297,7 +297,7 @@ func (s *Store) PurgeStaging(token string) error {
 	return nil
 }
 
-// StagingPath returns the staging file path for a partition blob. The
+// StagingPath returns the staging file path for an artifact blob. The
 // caller owns the file lifecycle; the path is validated to stay inside
 // <root>/staging/<token>/.
 func (s *Store) StagingPath(token, name string) (string, error) {
@@ -305,7 +305,7 @@ func (s *Store) StagingPath(token, name string) (string, error) {
 		return "", fmt.Errorf("imaging: invalid token")
 	}
 	if !validName(name) {
-		return "", fmt.Errorf("imaging: invalid partition name %q", name)
+		return "", fmt.Errorf("imaging: invalid artifact name %q", name)
 	}
 	return filepath.Join(s.stagingDir(token), name), nil
 }

@@ -45,14 +45,14 @@ func newStreamHandler(s *Store, validate func(string) (string, string, error)) *
 	return &StreamHandler{Store: s, ValidateToken: validate}
 }
 
-func streamReq(t *testing.T, token, partition string, body io.Reader, sum, size string) *http.Request {
+func streamReq(t *testing.T, token, artifact string, body io.Reader, sum, size string) *http.Request {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/images/stream", body)
 	if token != "" {
 		r.Header.Set("X-Lease-Token", token)
 	}
-	if partition != "" {
-		r.Header.Set("X-Partition-Name", partition)
+	if artifact != "" {
+		r.Header.Set("X-Artifact-Name", artifact)
 	}
 	if sum != "" {
 		r.Header.Set("X-SHA256", sum)
@@ -71,7 +71,7 @@ func shaOf(data []byte) string {
 func TestStreamHandlerHappyPath(t *testing.T) {
 	s := testStore(t)
 	const tok = "550e8400-e29b-41d4-a716-446655440000"
-	body := []byte("partition-image-bytes")
+	body := []byte("disk-image-bytes")
 
 	h := newStreamHandler(s, nil)
 	rec := httptest.NewRecorder()
@@ -179,11 +179,11 @@ func TestStreamHandlerBadInputs(t *testing.T) {
 	const tok = "tok-bad"
 
 	tests := []struct {
-		name      string
-		partition string
-		body      string
-		sum       string
-		size      string
+		name     string
+		artifact string
+		body     string
+		sum      string
+		size     string
 	}{
 		{"traversal name", "../evil", "x", shaOf([]byte("x")), "1"},
 		{"absolute name", "/etc/passwd", "x", shaOf([]byte("x")), "1"},
@@ -198,7 +198,7 @@ func TestStreamHandlerBadInputs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newStreamHandler(s, nil)
 			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, streamReq(t, tok, tt.partition, strings.NewReader(tt.body), tt.sum, tt.size))
+			h.ServeHTTP(rec, streamReq(t, tok, tt.artifact, strings.NewReader(tt.body), tt.sum, tt.size))
 			if rec.Code != http.StatusBadRequest {
 				t.Errorf("status = %d, want %d (body %q)", rec.Code, http.StatusBadRequest, rec.Body.String())
 			}
@@ -211,7 +211,7 @@ func TestStreamHandlerChecksumMismatchPurges(t *testing.T) {
 	const tok = "tok-mismatch"
 	body := []byte("real-bytes")
 
-	// Stream two partitions; the second one lies about its digest.
+	// Stream two artifacts; the second one lies about its digest.
 	h := newStreamHandler(s, nil)
 	rec1 := httptest.NewRecorder()
 	h.ServeHTTP(rec1, streamReq(t, tok, "sda1.img", strings.NewReader(string(body)), shaOf(body), fmt.Sprint(len(body))))
@@ -265,8 +265,8 @@ func promoteFixture(t *testing.T, s *Store) (revDir string, revID, tok string) {
 	t.Helper()
 	tok = "550e8400-e29b-41d4-a716-446655440000"
 	revID = "11111111-2222-4333-8444-555555555555"
-	stageFile(t, s, tok, "sda1.img", []byte("partition-one"))
-	stageFile(t, s, tok, "sda2.img", []byte("partition-two"))
+	stageFile(t, s, tok, "sda1.img", []byte("blob-one"))
+	stageFile(t, s, tok, "sda2.img", []byte("blob-two"))
 	if _, err := s.Promote(tok, revID, "lab1", "de:ad:be:ef:00:01", 1); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
@@ -321,14 +321,14 @@ func TestArtifactHandlerServes(t *testing.T) {
 		}
 	})
 
-	t.Run("partition blob", func(t *testing.T) {
+	t.Run("artifact blob", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, artifactReq(http.MethodGet, fixLab, fixMac, revID, "sda1.img"))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
 		}
-		if rec.Body.String() != "partition-one" {
-			t.Errorf("body = %q, want %q", rec.Body.String(), "partition-one")
+		if rec.Body.String() != "blob-one" {
+			t.Errorf("body = %q, want %q", rec.Body.String(), "blob-one")
 		}
 	})
 

@@ -10,12 +10,12 @@ have() { command -v "$1" >/dev/null 2>&1; }
 if ! have apk; then
 	echo "apk not found. Install manually, then run: make build && make check" >&2
 	echo "  go (>=1.25), make, qemu-system-x86_64, OVMF firmware (edk2-ovmf)," >&2
-	echo "  partclone, e2fsprogs, dosfstools, zstd, shellcheck, jq" >&2
+	echo "  e2fsprogs, dosfstools, zstd, shellcheck, jq" >&2
 	exit 1
 fi
 
 echo "==> Installing core toolchain (apk)"
-apk add --no-cache go make qemu-system-x86_64 e2fsprogs dosfstools zstd shellcheck jq partclone
+apk add --no-cache go make qemu-system-x86_64 e2fsprogs dosfstools zstd shellcheck jq
 
 echo "==> Checking OVMF firmware (needed for UEFI e2e tests)"
 if apk add --no-cache ovmf 2>/dev/null || apk add --no-cache edk2-ovmf 2>/dev/null; then

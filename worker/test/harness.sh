@@ -66,8 +66,10 @@ write_cmdline() {
 }
 
 # make_devices full|diskonly — by-id entries + backing "block devices".
+# The whole-disk model dd's the real bytes of devs/vda, so give it enough
+# content for a meaningful zstd round-trip.
 make_devices() {
-	printf 'DISK-BYTES' > "$DIR/devs/vda"
+	dd if=/dev/urandom of="$DIR/devs/vda" bs=4096 count=16 2>/dev/null
 	ln -s "$DIR/devs/vda" "$DIR/by-id/$TARGET"
 	if [ "$1" = full ]; then
 		printf 'PART1-BYTES' > "$DIR/devs/vda1"
@@ -138,35 +140,27 @@ case_capture_happy() {
 	write_verify_capture
 	printf 'ext4\n' > "$FX/blkid.vda1"
 	printf 'ext4\n' > "$FX/blkid.vda2"
-	printf 'label: gpt\nunit: sectors\nfirst-lba: 34\n' > "$FX/sfdisk.dump"
-	dd if=/dev/urandom of="$FX/pc.save.bytes" bs=256 count=1 2>/dev/null
 
 	run_init
 
 	assert_exit0_reboot
 	assert_grep 'VERIFY method=POST token=TOK-capture_happy' \
 		"$LOGD/curl.log" "verify call missing/wrong token"
-	assert_grep 'SFDISK_DUMP' "$LOGD/sfdisk.log" "sfdisk -d dump missing"
-	# SPEC §7 order: geometry streams first (n=0), then partitions in order.
-	assert_grep 'STREAM n=0 .*name=disk_geometry.sfdisk' \
-		"$LOGD/curl.log" "geometry not the first stream"
-	assert_grep 'STREAM n=1 .*name=vda1.ext4.img.zst' \
-		"$LOGD/curl.log" "vda1 blob stream missing"
-	assert_grep 'STREAM n=2 .*name=vda2.ext4.img.zst' \
-		"$LOGD/curl.log" "vda2 blob stream missing"
-	assert_eq "$(count_lines 'PARTCLONE mode=save' "$LOGD/partclone.log")" \
-		2 "partclone save count"
-	assert_grep 'PARTCLONE mode=save fs=ext4 src=.*devs/vda1 ' \
-		"$LOGD/partclone.log" "vda1 not saved via partclone.ext4"
+	# Whole-disk model: exactly one artifact, canonically named disk.img.zst.
+	assert_eq "$(count_lines '^STREAM' "$LOGD/curl.log")" \
+		1 "must stream exactly one whole-disk artifact"
+	assert_grep 'STREAM n=0 .*name=disk\.img\.zst' \
+		"$LOGD/curl.log" "disk.img.zst stream missing"
 
-	# Geometry body must equal the sfdisk dump fixture.
-	if cmp -s "$LOGD/stream-body-0-disk_geometry.sfdisk.bin" "$FX/sfdisk.dump"; then
+	# The streamed blob must decompress to the exact bytes of the target disk.
+	if zstd -d -c "$LOGD/stream-body-0-disk.img.zst.bin" 2>/dev/null |
+		cmp -s - "$DIR/devs/vda"; then
 		ok
 	else
-		bad "streamed geometry != sfdisk dump fixture"
+		bad "streamed disk.img.zst != target disk bytes"
 	fi
 
-	# Strong invariant: every streamed body's real digest/size equals what
+	# Strong invariant: the streamed body's real digest/size equals what
 	# the worker declared in X-SHA256/X-Size (SPEC §5.2).
 	for b in "$LOGD"/stream-body-*.bin; do
 		[ -f "$b" ] || continue
@@ -181,14 +175,6 @@ case_capture_happy() {
 		assert_eq "$got_size" "$want_size" "stream $base X-Size"
 	done
 
-	# Partition blobs must decompress to exactly what partclone produced.
-	if zstd -d -c "$LOGD/stream-body-1-vda1.ext4.img.zst.bin" 2>/dev/null |
-		cmp -s - "$FX/pc.save.bytes"; then
-		ok
-	else
-		bad "vda1 blob != zstd(partclone save output)"
-	fi
-
 	assert_grep 'COMPLETE .*"success":true' "$LOGD/curl.log" "complete(true) missing"
 }
 
@@ -198,7 +184,6 @@ case_stream_rejected() {
 	write_verify_capture
 	printf 'ext4\n' > "$FX/blkid.vda1"
 	printf 'ext4\n' > "$FX/blkid.vda2"
-	printf 'label: dos\n' > "$FX/sfdisk.dump"
 	printf '22\n{"error":"checksum mismatch"}\n' > "$FX/stream"
 
 	run_init
@@ -209,33 +194,49 @@ case_stream_rejected() {
 	assert_grep 'COMPLETE .*"success":false' "$LOGD/curl.log" "complete(false) missing"
 }
 
-case_zero_partitions() {
-	new_case zero_partitions
+# Superfloppy disks (no partition table, zero partitions) are legitimate in
+# the whole-disk model: dd clones whatever the disk holds (SPEC §7 step 2).
+case_capture_superfloppy() {
+	new_case capture_superfloppy
 	make_devices diskonly
 	write_verify_capture
 
 	run_init
 
 	assert_exit0_reboot
-	assert_grep 'COMPLETE .*"success":false' "$LOGD/curl.log" "complete(false) missing"
-	assert_nogrep 'STREAM' "$LOGD/curl.log" "must not stream with zero partitions"
-	assert_nogrep 'SFDISK_DUMP' "$LOGD/sfdisk.log" \
-		"must fail closed before dumping geometry"
+	assert_grep 'STREAM n=0 .*name=disk\.img\.zst' \
+		"$LOGD/curl.log" "superfloppy disk must clone successfully"
+	if zstd -d -c "$LOGD/stream-body-0-disk.img.zst.bin" 2>/dev/null |
+		cmp -s - "$DIR/devs/vda"; then
+		ok
+	else
+		bad "superfloppy stream != target disk bytes"
+	fi
+	assert_grep 'COMPLETE .*"success":true' "$LOGD/curl.log" "complete(true) missing"
 }
 
-case_unknown_fstype() {
-	new_case unknown_fstype
+# An unrecognized filesystem is irrelevant to a faithful whole-disk clone:
+# there is no fstype probe gate (dd clones whatever the disk holds).
+case_capture_unknown_fstype() {
+	new_case capture_unknown_fstype
 	make_devices full
 	write_verify_capture
-	# No blkid.vda1 fixture → vda1 reports an unknown filesystem.
-	printf 'ext4\n' > "$FX/blkid.vda2"
+	# No blkid fixtures → every partition reports an unknown filesystem.
 
 	run_init
 
 	assert_exit0_reboot
-	assert_grep 'COMPLETE .*"success":false' "$LOGD/curl.log" "complete(false) missing"
-	assert_nogrep 'STREAM' "$LOGD/curl.log" "must fail closed before any stream"
-	assert_nogrep 'PARTCLONE' "$LOGD/partclone.log" "must not save with unknown fstype"
+	assert_eq "$(count_lines '^STREAM' "$LOGD/curl.log")" \
+		1 "must stream exactly one whole-disk artifact"
+	assert_grep 'STREAM n=0 .*name=disk\.img\.zst' \
+		"$LOGD/curl.log" "unknown-fstype disk must clone successfully"
+	if zstd -d -c "$LOGD/stream-body-0-disk.img.zst.bin" 2>/dev/null |
+		cmp -s - "$DIR/devs/vda"; then
+		ok
+	else
+		bad "unknown-fstype stream != target disk bytes"
+	fi
+	assert_grep 'COMPLETE .*"success":true' "$LOGD/curl.log" "complete(true) missing"
 }
 
 # --- US-008: NTFS dirty-bit capture guardrail -------------------------------
@@ -248,7 +249,6 @@ case_capture_ntfs_dirty() {
 	printf 'ext4\n' > "$FX/blkid.vda2"
 	# vda1 is an NTFS volume flagged dirty → capture must abort first.
 	printf 'Checking NTFS volume...\nVolume is dirty. Please run chkdsk.\n' > "$FX/ntfsfix.vda1"
-	printf 'label: gpt\nunit: sectors\nfirst-lba: 34\n' > "$FX/sfdisk.dump"
 
 	run_init
 
@@ -258,11 +258,7 @@ case_capture_ntfs_dirty() {
 	assert_grep 'dirty or hibernated' "$LOGD/init.out" \
 		"descriptive dirty-NTFS error missing"
 	assert_grep 'COMPLETE .*"success":false' "$LOGD/curl.log" "complete(false) missing"
-	assert_nogrep 'SFDISK_DUMP' "$LOGD/sfdisk.log" \
-		"must fail closed before dumping geometry"
 	assert_nogrep 'STREAM' "$LOGD/curl.log" "must abort before any stream"
-	assert_nogrep 'PARTCLONE' "$LOGD/partclone.log" \
-		"must not save with a dirty NTFS volume"
 }
 
 case_capture_ntfs_clean() {
@@ -272,8 +268,6 @@ case_capture_ntfs_clean() {
 	printf 'ntfs\n' > "$FX/blkid.vda1"
 	printf 'ext4\n' > "$FX/blkid.vda2"
 	printf 'NTFS volume is clean.\n' > "$FX/ntfsfix.vda1"
-	printf 'label: gpt\nunit: sectors\nfirst-lba: 34\n' > "$FX/sfdisk.dump"
-	dd if=/dev/urandom of="$FX/pc.save.bytes" bs=256 count=1 2>/dev/null
 
 	run_init
 
@@ -281,8 +275,8 @@ case_capture_ntfs_clean() {
 	assert_grep 'NTFSFIX dev=vda1 noaction=yes' "$LOGD/ntfsfix.log" \
 		"ntfsfix -n not run on the NTFS partition"
 	assert_grep 'is clean' "$LOGD/init.out" "clean NTFS not logged"
-	assert_grep 'PARTCLONE mode=save fs=ntfs' "$LOGD/partclone.log" \
-		"clean NTFS partition not saved"
+	assert_grep 'STREAM n=0 .*name=disk\.img\.zst' \
+		"$LOGD/curl.log" "clean NTFS disk must clone"
 	assert_grep 'COMPLETE .*"success":true' "$LOGD/curl.log" \
 		"clean NTFS should capture successfully"
 }
@@ -303,36 +297,25 @@ case_capture_ntfs_cannot_determine() {
 		"descriptive cannot-determine error missing"
 	assert_grep 'COMPLETE .*"success":false' "$LOGD/curl.log" "complete(false) missing"
 	assert_nogrep 'STREAM' "$LOGD/curl.log" "must abort before any stream"
-	assert_nogrep 'PARTCLONE' "$LOGD/partclone.log" \
-		"must not save when NTFS state is unknown"
 }
 
 # ---------------------------------------------------------------- deploy
 
-# stage_deploy_artifacts — plaintext blobs + zstd-compressed GET fixtures +
-# geometry. $1: manifest digest override for vda1 ("" = correct digest).
+# stage_deploy_artifacts — whole-disk zstd blob + GET fixture + manifest.
+# $1: manifest digest override for disk.img.zst ("" = correct digest).
 stage_deploy_artifacts() {
-	yes 'BLOB-ONE-DATA' | head -n 30 > "$DIR/plain.vda1"
-	yes 'BLOB-TWO-DATA' | head -n 40 > "$DIR/plain.vda2"
-	printf 'label: gpt\nunit: sectors\nfirst-lba: 34\n' > "$DIR/geom"
-
-	zstd -c "$DIR/plain.vda1" > "$FX/get.vda1.ext4.img.zst" 2>/dev/null
-	zstd -c "$DIR/plain.vda2" > "$FX/get.vda2.ext4.img.zst" 2>/dev/null
-	cp "$DIR/geom" "$FX/get.disk_geometry.sfdisk"
+	dd if=/dev/urandom of="$DIR/plain.disk" bs=4096 count=16 2>/dev/null
+	zstd -c "$DIR/plain.disk" > "$FX/get.disk.img.zst" 2>/dev/null
 
 	if [ -n "$1" ]; then
 		s1="$1"
 	else
-		s1=$(sha256sum "$FX/get.vda1.ext4.img.zst" | cut -d' ' -f1)
+		s1=$(sha256sum "$FX/get.disk.img.zst" | cut -d' ' -f1)
 	fi
-	n1=$(wc -c < "$FX/get.vda1.ext4.img.zst")
-	s2=$(sha256sum "$FX/get.vda2.ext4.img.zst" | cut -d' ' -f1)
-	n2=$(wc -c < "$FX/get.vda2.ext4.img.zst")
-	sg=$(sha256sum "$FX/get.disk_geometry.sfdisk" | cut -d' ' -f1)
-	ng=$(wc -c < "$FX/get.disk_geometry.sfdisk")
+	n1=$(wc -c < "$FX/get.disk.img.zst")
 
-	printf '{"revision_id":"REV-1","node_mac":"%s","seq":1,"files":[{"name":"vda1.ext4.img.zst","sha256":"%s","size":%s},{"name":"vda2.ext4.img.zst","sha256":"%s","size":%s},{"name":"disk_geometry.sfdisk","sha256":"%s","size":%s}]}\n' \
-		"$MAC" "$s1" "$n1" "$s2" "$n2" "$sg" "$ng" > "$DIR/manifest.json"
+	printf '{"revision_id":"REV-1","node_mac":"%s","seq":1,"files":[{"name":"disk.img.zst","sha256":"%s","size":%s}]}\n' \
+		"$MAC" "$s1" "$n1" > "$DIR/manifest.json"
 	{ printf '0\n'; cat "$DIR/manifest.json"; } > "$FX/get.manifest.json"
 }
 
@@ -346,23 +329,12 @@ case_deploy_happy() {
 
 	assert_exit0_reboot
 	assert_grep 'GET .*manifest.json' "$LOGD/curl.log" "manifest not fetched"
-	assert_grep 'GET .*vda1.ext4.img.zst' "$LOGD/curl.log" "vda1 blob not fetched"
-	assert_grep 'GET .*vda2.ext4.img.zst' "$LOGD/curl.log" "vda2 blob not fetched"
-	assert_grep 'GET .*disk_geometry.sfdisk' "$LOGD/curl.log" "geometry not fetched"
-	assert_grep 'SFDISK_APPLY dev=.*bytes=[1-9]' "$LOGD/sfdisk.log" \
-		"geometry not applied (empty or missing stdin)"
-	assert_eq "$(count_lines 'PARTCLONE mode=restore' "$LOGD/partclone.log")" \
-		2 "partclone restore count"
-	# Blobs sorted by name map to partitions by index: vda1→part1, vda2→part2.
-	if cmp -s "$LOGD/restore-0-ext4.bin" "$DIR/plain.vda1"; then
+	assert_grep 'GET .*disk\.img\.zst' "$LOGD/curl.log" "disk blob not fetched"
+	# The whole-disk write must land byte-identical on the target device.
+	if cmp -s "$DIR/plain.disk" "$DIR/devs/vda"; then
 		ok
 	else
-		bad "first restore != decompressed vda1 blob"
-	fi
-	if cmp -s "$LOGD/restore-1-ext4.bin" "$DIR/plain.vda2"; then
-		ok
-	else
-		bad "second restore != decompressed vda2 blob"
+		bad "target disk != decompressed disk.img.zst"
 	fi
 	assert_grep 'COMPLETE .*"success":true' "$LOGD/curl.log" "complete(true) missing"
 }
@@ -371,18 +343,54 @@ case_deploy_digest_mismatch() {
 	new_case deploy_digest_mismatch
 	make_devices full
 	write_verify_deploy
-	# 64-char all-zeros digest for vda1 — verification must fail closed
-	# before any device write (SPEC §8–§9).
+	# 64-char all-zeros digest — verification must fail closed before any
+	# device write (SPEC §8–§9).
 	stage_deploy_artifacts "0000000000000000000000000000000000000000000000000000000000000000"
+	cp "$DIR/devs/vda" "$DIR/vda.orig"
 
 	run_init
 
 	assert_exit0_reboot
 	assert_grep 'GET .*manifest.json' "$LOGD/curl.log" "manifest not fetched"
-	assert_nogrep 'SFDISK_APPLY' "$LOGD/sfdisk.log" \
-		"must not apply geometry before all digests verify"
-	assert_nogrep 'PARTCLONE' "$LOGD/partclone.log" \
-		"must not restore before all digests verify"
+	if cmp -s "$DIR/vda.orig" "$DIR/devs/vda"; then
+		ok
+	else
+		bad "target disk was written despite digest mismatch"
+	fi
+	assert_grep 'COMPLETE .*"success":false' "$LOGD/curl.log" "complete(false) missing"
+}
+
+# Pre-pivot revisions (disk_geometry.sfdisk + partition blobs) are
+# incompatible with the whole-disk model and must fail closed — even when
+# they carry exactly one partition blob, which would otherwise pass the
+# "exactly one *.img.zst" rule and corrupt the whole disk (SPEC §6).
+case_deploy_pre_pivot_rejected() {
+	new_case deploy_pre_pivot_rejected
+	make_devices full
+	write_verify_deploy
+	printf 'BLOB\n' > "$DIR/plain.vda1"
+	zstd -c "$DIR/plain.vda1" > "$FX/get.vda1.ext4.img.zst" 2>/dev/null
+	printf 'label: gpt\n' > "$FX/get.disk_geometry.sfdisk"
+	s1=$(sha256sum "$FX/get.vda1.ext4.img.zst" | cut -d' ' -f1)
+	n1=$(wc -c < "$FX/get.vda1.ext4.img.zst")
+	sg=$(sha256sum "$FX/get.disk_geometry.sfdisk" | cut -d' ' -f1)
+	ng=$(wc -c < "$FX/get.disk_geometry.sfdisk")
+	printf '{"revision_id":"REV-1","node_mac":"%s","seq":1,"files":[{"name":"vda1.ext4.img.zst","sha256":"%s","size":%s},{"name":"disk_geometry.sfdisk","sha256":"%s","size":%s}]}\n' \
+		"$MAC" "$s1" "$n1" "$sg" "$ng" > "$DIR/manifest.json"
+	{ printf '0\n'; cat "$DIR/manifest.json"; } > "$FX/get.manifest.json"
+	cp "$DIR/devs/vda" "$DIR/vda.orig"
+
+	run_init
+
+	assert_exit0_reboot
+	assert_grep 'GET .*manifest.json' "$LOGD/curl.log" "manifest not fetched"
+	assert_nogrep 'GET .*vda1\.ext4\.img\.zst' "$LOGD/curl.log" \
+		"must reject before fetching any pre-pivot blob"
+	if cmp -s "$DIR/vda.orig" "$DIR/devs/vda"; then
+		ok
+	else
+		bad "target disk was written for a pre-pivot revision"
+	fi
 	assert_grep 'COMPLETE .*"success":false' "$LOGD/curl.log" "complete(false) missing"
 }
 
@@ -531,9 +539,9 @@ case_iface_autodetect() {
 
 # ---------------------------------------------------------------- runner
 
-for c in capture_happy stream_rejected zero_partitions unknown_fstype \
+for c in capture_happy stream_rejected capture_superfloppy capture_unknown_fstype \
 	capture_ntfs_dirty capture_ntfs_clean capture_ntfs_cannot_determine \
-	deploy_happy deploy_digest_mismatch \
+	deploy_happy deploy_digest_mismatch deploy_pre_pivot_rejected \
 	deploy_uefi_nvram_restore deploy_uefi_nvram_verified deploy_bios_skip_nvram \
 	verify_forbidden target_disk_missing missing_kernel_args \
 	dhcp_failure iface_autodetect; do

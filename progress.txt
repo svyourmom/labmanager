@@ -398,3 +398,54 @@ verification output, and any environment deviations.
   NVRAM behavior need real-hardware validation (US-011/QEMU-guest era); the
   recreate-all-vendors approach is best-effort bootability recovery,
   OS-targeted entry selection is future work.
+
+## 2026-12-07 — PLAN REVISION: whole-disk model (user-directed pivot)
+- User directive: "the tool should clone disks, not chunks" — confirmed as
+  "the pure disk model". A revision is now ONE whole-disk artifact
+  (disk.img.zst); partitions are never exposed as separate artifacts or
+  selectors. partclone/sfdisk tooling is out of the worker entirely.
+- worker/rootfs/init rewritten:
+  - task_capture: enumerate partitions (safety inspection only) → NTFS
+    dirty-bit guard (US-008, unchanged semantics) → pipefail subshell
+    `dd if=<disk> bs=1M | zstd -c > scratch/disk.img.zst` → single
+    stream_blob. Zero partitions is now LEGAL (superfloppy disks clone
+    faithfully); unknown fstype is irrelevant to a byte-faithful clone, so
+    the old fstype-probe gate is gone.
+  - task_deploy: manifest gate — exactly one `*.img.zst` file entry AND no
+    `disk_geometry.sfdisk` entry (the geometry rule catches single-partition
+    pre-pivot revisions that would otherwise pass the count rule and corrupt
+    a whole disk) → fetch+digest-verify → pipefail subshell
+    `zstd -d -c | dd of=<disk> bs=1M conv=fsync` → re-enumerate partitions
+    for the EFI NVRAM guard (US-008, unchanged, now step 6) → complete.
+  - pipefail is enabled ONLY inside the two capture/deploy subshells —
+    never globally (it would break the sed|head pipelines in json_str /
+    get_arg). Busybox ash pipefail support empirically verified; shellcheck
+    SC3040 false positives carry targeted disable directives with rationale.
+- worker/SPEC.md: revision note in header; §5.2 header renamed
+  X-Partition-Name → X-Artifact-Name; §6 single-artifact model +
+  classification rules; §7 dd-based capture + RAM note; §8 whole-disk
+  deploy + enumeration note; §9 fail table updated.
+- Worker harness: capture_happy now asserts the streamed blob
+  decompresses to the exact target-disk bytes (digest/size invariant loop
+  kept generic); zero_partitions/unknown_fstype repurposed into
+  capture_superfloppy/capture_unknown_fstype expecting faithful-clone
+  success; NTFS cases keep ntfsfix assertions, drop sfdisk/partclone ones;
+  stage_deploy_artifacts stages one disk.img.zst; deploy_happy asserts
+  devs/vda == decompressed blob; NEW deploy_pre_pivot_rejected (single
+  partition blob + geometry manifest → rejected before any fetch, disk
+  untouched, complete(false)). 18 cases / 101 assertions, all green.
+  Dead stubs removed: partclone.{ext2,ext4,fat32,ntfs}, partclone_stub,
+  sfdisk. curl stub parses X-Artifact-Name.
+- Go side: X-Partition-Name → X-Artifact-Name in the stream handler +
+  tests; dead .sfdisk content-type case dropped; "no staged partitions" →
+  "no staged artifacts"; partition-era comments reworded (store.go,
+  server.go, labmanagerd). PRD.json: US-004/005/009/010 wording aligned to
+  the disk model. scripts/bootstrap.sh no longer installs partclone.
+- Compatibility: pre-pivot revisions are NOT deployable — the worker's
+  exactly-one-*.img.zst / no-geometry gate fails them closed. No migration
+  tooling (lab is pre-production; re-capture is the migration path).
+- Gates: make check (fmt+vet+test-race+shellcheck) green; worker
+  check/test/check-rootfs green.
+- Notes: production initramfs must bundle real zstd + pipefail-capable ash
+  — re-verify at US-011 packaging. Whole-disk capture size = full disk;
+  delta sync (US-010) is the mitigation story, now over disk blobs.

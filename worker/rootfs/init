@@ -94,7 +94,7 @@ stream_blob() {
 	sb_size=$(wc -c < "$2") || return 1
 	curl -sf -X POST \
 		-H "X-Lease-Token: $LABM_TOKEN" \
-		-H "X-Partition-Name: $1" \
+		-H "X-Artifact-Name: $1" \
 		-H "X-SHA256: $sb_sum" \
 		-H "X-Size: $sb_size" \
 		--data-binary "@$2" \
@@ -200,35 +200,16 @@ enumerate_partitions() {
 	return 0
 }
 
-# probe_fstypes
-#   Probes every enumerated partition via blkid, setting PART_FSTYPE_<i>.
-#   Returns non-zero if any fstype is empty (unknown filesystem).
-# PART_REAL_<i> is assigned via eval (POSIX sh has no arrays), so SC2154
-# "referenced but not assigned" is a false positive on eval-generated refs.
-# shellcheck disable=SC2154
-probe_fstypes() {
-	_i=0
-	while [ "$_i" -lt "$PART_COUNT" ]; do
-		eval "_pr=\$PART_REAL_$_i"
-		_ft=$(blkid -s TYPE -o value "$_pr")
-		eval "PART_FSTYPE_$_i=$_ft"
-		if [ -z "$_ft" ]; then
-			return 1
-		fi
-		_i=$((_i + 1))
-	done
-	return 0
-}
-
 # --- US-008 guardrails (worker-implemented) ---------------------------------
 #
-# PART_* globals are assigned via eval (POSIX sh has no arrays); see the note
-# on probe_fstypes — SC2154 on eval-generated refs is a false positive.
+# PART_* globals are assigned via eval (POSIX sh has no arrays); SC2154 on
+# eval-generated refs is a false positive.
 
 # task_ntfs_guard — CAPTURE pre-flight (SPEC §7 step 3). Refuses to image a
 # dirty or hibernated NTFS volume: such an image would carry a broken Windows
-# boot state into every lab session. Runs after probe_fstypes and before any
-# geometry dump or stream. For every partition whose fstype is ntfs, run
+# boot state into every lab session. Safety inspection only — the clone itself
+# is a faithful whole-disk dd and does not depend on any fstype probe. For
+# every partition, probe blkid TYPE inline; for every ntfs partition, run
 # 'ntfsfix -n' (no-action: read-only, writes nothing) and fail closed when the
 # volume is flagged dirty/hibernated or its state cannot be determined. Sets
 # ntfs_check_error (a descriptive, operator-actionable message) on failure.
@@ -238,9 +219,9 @@ task_ntfs_guard() {
 	ntfs_check_error=
 	_ntfs_i=0
 	while [ "$_ntfs_i" -lt "$PART_COUNT" ]; do
-		eval "_ntfs_fstype=\$PART_FSTYPE_$_ntfs_i"
 		eval "_ntfs_real=\$PART_REAL_$_ntfs_i"
-		if [ "$_ntfs_fstype" = ntfs ]; then
+		_ntfs_ft=$(blkid -s TYPE -o value "$_ntfs_real")
+		if [ "$_ntfs_ft" = ntfs ]; then
 			_ntfs_base=$(basename "$_ntfs_real")
 			_ntfs_out="$LABM_SCRATCH_DIR/ntfsfix-$_ntfs_i.out"
 			if ! command -v ntfsfix >/dev/null 2>&1; then
@@ -270,14 +251,15 @@ task_ntfs_guard() {
 	return 0
 }
 
-# task_efi_boot_entries DISK_REAL — DEPLOY post-restore NVRAM guardrail
-# (SPEC §8 step 7). On UEFI nodes the firmware NVRAM may still point at boot
-# entries whose partition UUIDs no longer match the restored ESP (the restore
-# rewrites the ESP; some firmwares drop NVRAM entries outright). Verify the
-# vendor boot entries against the restored ESP and recreate any missing one
-# with 'efibootmgr --create', so the machine is bootable after imaging.
+# task_efi_boot_entries DISK_REAL — DEPLOY post-write NVRAM guardrail
+# (SPEC §8 step 6). On UEFI nodes the firmware NVRAM may still point at boot
+# entries whose partition UUIDs no longer match the restored ESP (the
+# whole-disk write rewrites the ESP; some firmwares drop NVRAM entries
+# outright). Verify the vendor boot entries against the restored ESP and
+# recreate any missing one with 'efibootmgr --create', so the machine is
+# bootable after imaging.
 #
-# Non-fatal by design: the payload is already restored and digest-intact, so a
+# Non-fatal by design: the payload is already written and digest-intact, so a
 # failure here degrades to "use the firmware boot menu" rather than marking a
 # good deployment failed (SPEC §9). DISK_REAL is the resolved target disk
 # (e.g. /dev/sda), passed to efibootmgr --disk.
@@ -350,56 +332,43 @@ task_efi_boot_entries() {
 	return 0
 }
 
-# PART_* globals are assigned via eval (POSIX sh has no arrays); see the
-# note on probe_fstypes — SC2154 on eval-generated refs is a false positive.
+# PART_* globals are assigned via eval (POSIX sh has no arrays); SC2154 on
+# eval-generated refs is a false positive.
 # shellcheck disable=SC2154
 task_capture() {
 	# Resolve target disk.
 	_target_real=$(readlink -f "$LABM_BY_ID_DIR/$TARGET_DEV_ID") || return 1
 
-	# Enumerate partitions (by numeric suffix).
+	# Enumerate partitions (by numeric suffix) — safety inspection only, for
+	# the NTFS guard. Zero partitions is fine: superfloppy disks are
+	# legitimate and the clone is faithful either way (SPEC §7 step 2).
 	enumerate_partitions "$LABM_BY_ID_DIR" "$TARGET_DEV_ID"
 
-	# Zero partitions → fail.
-	if [ "$PART_COUNT" -eq 0 ]; then
-		return 1
-	fi
-
-	# Probe all fstypes via blkid BEFORE any streaming.
-	probe_fstypes || return 1
-
 	# US-008: refuse to image a dirty/hibernated NTFS volume, before any
-	# geometry dump or stream (SPEC §7 step 3, §9).
+	# streaming (SPEC §7 step 3, §9).
 	task_ntfs_guard || return 1
 
-	# Dump geometry.
-	sfdisk -d "$_target_real" > "$LABM_SCRATCH_DIR/disk_geometry.sfdisk" || return 1
+	# Clone the whole disk into scratch. pipefail subshell: a mid-stream dd
+	# read error must never be masked by zstd's success (silent truncation).
+	# The compressed blob lives in RAM scratch — compressed size must fit
+	# (SPEC §7 RAM note).
+	(
+		# busybox ash supports pipefail (verified on-target); shellcheck's
+		# POSIX dialect does not know it — SC3040 is a false positive here.
+		# shellcheck disable=SC3040
+		set -o pipefail
+		dd if="$_target_real" bs=1M 2>/dev/null |
+			zstd -c > "$LABM_SCRATCH_DIR/disk.img.zst"
+	) || return 1
 
-	# Stream geometry first (n=0).
-	stream_blob disk_geometry.sfdisk "$LABM_SCRATCH_DIR/disk_geometry.sfdisk" || return 1
-
-	# Per partition in numeric order: partclone → zstd → stream.
-	_i=0
-	while [ "$_i" -lt "$PART_COUNT" ]; do
-		eval "_pr=\$PART_REAL_$_i"
-		eval "_pn=\$PART_NAME_$_i"
-		eval "_pf=\$PART_FSTYPE_$_i"
-
-		# Two-stage: partclone save → raw → zstd → blob.
-		partclone."$_pf" -c -s "$_pr" -o - > "$LABM_SCRATCH_DIR/$_pn.raw" || return 1
-		zstd -c "$LABM_SCRATCH_DIR/$_pn.raw" > "$LABM_SCRATCH_DIR/$_pn.$_pf.img.zst" || return 1
-		rm -f "$LABM_SCRATCH_DIR/$_pn.raw"
-
-		stream_blob "$_pn.$_pf.img.zst" "$LABM_SCRATCH_DIR/$_pn.$_pf.img.zst" || return 1
-
-		_i=$((_i + 1))
-	done
+	# Single whole-disk artifact (SPEC §6/§7 step 5).
+	stream_blob disk.img.zst "$LABM_SCRATCH_DIR/disk.img.zst" || return 1
 
 	return 0
 }
 
-# MANIFEST_* / SORTED_BLOB_NAME_* globals are assigned via eval; see the
-# note on probe_fstypes — SC2154 on eval-generated refs is a false positive.
+# MANIFEST_* globals are assigned via eval; SC2154 on eval-generated refs is
+# a false positive.
 # shellcheck disable=SC2154
 task_deploy() {
 	# DEPLOY without a manifest → fail.
@@ -415,104 +384,77 @@ task_deploy() {
 	_tmpm="$LABM_SCRATCH_DIR/_manifest_files"
 	tr '{' '\n' < "$LABM_SCRATCH_DIR/manifest.json" > "$_tmpm"
 
-	MANIFEST_COUNT=0
-	MANIFEST_NAMES=""
+	# Whole-disk model (SPEC §6): exactly one *.img.zst entry, no
+	# disk_geometry.sfdisk entry (pre-pivot revisions are incompatible).
+	_img_count=0
+	_img_name=
+	_img_sha=
+	_img_size=
+	_geo_seen=0
 
 	while IFS= read -r _line; do
 		# Each file object line contains "name", "sha256", "size".
 		_mn=$(printf '%s\n' "$_line" | json_str name)
 		[ -n "$_mn" ] || continue
-		eval "MANIFEST_NAME_$MANIFEST_COUNT=$_mn"
 		_sha=$(printf '%s\n' "$_line" | json_str sha256)
-		eval "MANIFEST_SHA_$MANIFEST_COUNT=$_sha"
 		_sz=$(printf '%s\n' "$_line" | json_str size)
-		eval "MANIFEST_SIZE_$MANIFEST_COUNT=$_sz"
-		MANIFEST_NAMES="$MANIFEST_NAMES $_mn"
-		MANIFEST_COUNT=$((MANIFEST_COUNT + 1))
+		case "$_mn" in
+		*.img.zst)
+			_img_count=$((_img_count + 1))
+			_img_name="$_mn"
+			_img_sha="$_sha"
+			_img_size="$_sz"
+			;;
+		disk_geometry.sfdisk)
+			_geo_seen=1
+			;;
+		esac
 	done < "$_tmpm"
 	rm -f "$_tmpm"
 
-	if [ "$MANIFEST_COUNT" -eq 0 ]; then
+	if [ "$_img_count" -ne 1 ] || [ "$_geo_seen" -ne 0 ]; then
 		return 1
 	fi
 
-	# Derive manifest prefix (strip the filename from the URL path).
-	_mprefix=$(printf '%s' "$MANIFEST_URL" | sed 's|/[^/]*$||')
+	# Fetch the artifact and verify digest + size before any device write.
+	curl -sf -o "$LABM_SCRATCH_DIR/$_img_name" \
+		"$LABM_SERVER$(printf '%s' "$MANIFEST_URL" | sed 's|/[^/]*$||')/$_img_name" ||
+		return 1
 
-	# Fetch every artifact and verify digest + size before proceeding.
-	_i=0
-	while [ "$_i" -lt "$MANIFEST_COUNT" ]; do
-		eval "_mn=\$MANIFEST_NAME_$_i"
-		eval "_want_sha=\$MANIFEST_SHA_$_i"
-		eval "_want_sz=\$MANIFEST_SIZE_$_i"
+	_got_sha=$(sha256sum "$LABM_SCRATCH_DIR/$_img_name" | cut -d' ' -f1)
+	if [ "$_got_sha" != "$_img_sha" ]; then
+		return 1
+	fi
 
-		# Fetch artifact.
-		curl -sf -o "$LABM_SCRATCH_DIR/$_mn" "$LABM_SERVER$_mprefix/$_mn" || return 1
-
-		# Verify sha256.
-		_got_sha=$(sha256sum "$LABM_SCRATCH_DIR/$_mn" | cut -d' ' -f1)
-		if [ "$_got_sha" != "$_want_sha" ]; then
-			return 1
-		fi
-
-		# Verify size.
-		_got_sz=$(wc -c < "$LABM_SCRATCH_DIR/$_mn")
-		if [ "$_got_sz" != "$_want_sz" ]; then
-			return 1
-		fi
-
-		_i=$((_i + 1))
-	done
-
-	# Geometry must exist and be non-empty.
-	if [ ! -s "$LABM_SCRATCH_DIR/disk_geometry.sfdisk" ]; then
+	_got_sz=$(wc -c < "$LABM_SCRATCH_DIR/$_img_name")
+	if [ "$_got_sz" != "$_img_size" ]; then
 		return 1
 	fi
 
 	# Resolve target real path.
 	_target_real=$(readlink -f "$LABM_BY_ID_DIR/$TARGET_DEV_ID") || return 1
 
-	# Apply geometry.
-	sfdisk --force "$_target_real" < "$LABM_SCRATCH_DIR/disk_geometry.sfdisk" || return 1
+	# Write the whole disk. pipefail subshell: the blob is digest-verified,
+	# but pipefail makes that a guarantee rather than an assumption — a zstd
+	# failure is never masked by dd's success, and dd's own status (the write)
+	# is always checked (SPEC §8 step 5).
+	(
+		# busybox ash supports pipefail (verified on-target); shellcheck's
+		# POSIX dialect does not know it — SC3040 is a false positive here.
+		# shellcheck disable=SC3040
+		set -o pipefail
+		zstd -d -c "$LABM_SCRATCH_DIR/$_img_name" |
+			dd of="$_target_real" bs=1M conv=fsync 2>/dev/null
+	) || return 1
 
-	# Sort blob names in C locale.
-	_tmpbs="$LABM_SCRATCH_DIR/_blob_sort"
-	for _mn in $MANIFEST_NAMES; do
-		case "$_mn" in
-		*.img.zst) printf '%s\n' "$_mn" ;;
-		esac
-	done | LC_ALL=C sort > "$_tmpbs"
-
-	# Enumerate target partitions by numeric suffix (post-apply).
+	# Enumerate target partitions (by-id) so the NVRAM guard below can locate
+	# the restored ESP. On real hardware the kernel may need a partition-table
+	# re-read after a whole-disk write before new -part* nodes appear;
+	# packaging gap recorded in progress.txt (US-011).
 	enumerate_partitions "$LABM_BY_ID_DIR" "$TARGET_DEV_ID"
-	_blob_count=0
-	while IFS= read -r _bn; do
-		_blob_count=$((_blob_count + 1))
-		eval "SORTED_BLOB_NAME_${_blob_count}='$_bn'"
-	done < "$_tmpbs"
-
-	if [ "$PART_COUNT" -ne "$_blob_count" ]; then
-		return 1
-	fi
-
-	# Restore blobs in order to partitions (name-sorted blobs → numeric-partition order).
-	_i=1
-	while [ "$_i" -le "$_blob_count" ]; do
-		eval "_bn=\$SORTED_BLOB_NAME_$(( _i ))"
-		# Extract fstype: component after last '.' before .img.zst.
-		_stype=$(printf '%s' "$_bn" | sed 's/\.img\.zst$//' | sed 's/.*\.//')
-
-		# Map to partition by index.
-		_pi=$((_i - 1))
-		eval "_pr=\$PART_REAL_$(( _pi ))"
-
-		zstd -d -c "$LABM_SCRATCH_DIR/$_bn" | partclone."$_stype" -r -s - -o "$_pr" || return 1
-
-		_i=$((_i + 1))
-	done
 
 	# US-008: on UEFI nodes, verify/restore the firmware boot entries against
-	# the restored ESP (SPEC §8 step 7, §9). Non-fatal: the payload is intact.
+	# the restored ESP (SPEC §8 step 6, §9). Non-fatal: the payload is intact.
 	task_efi_boot_entries "$_target_real"
 
 	return 0

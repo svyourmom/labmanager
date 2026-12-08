@@ -17,12 +17,13 @@ import (
 
 // StreamHandler handles POST /api/v1/images/stream.
 //
-// The ephemeral worker (US-005) streams each partition blob of a CAPTURE
-// task as one request. Required headers:
+// The ephemeral worker (US-005) streams each artifact blob of a CAPTURE
+// task as one request. In the whole-disk model a capture is a single
+// disk.img.zst artifact. Required headers:
 //
-//	X-Lease-Token:    the task's lease token
-//	X-Partition-Name: safe single-component file name for the blob
-//	X-SHA256:         hex SHA-256 digest the client expects to send
+//	X-Lease-Token:     the task's lease token
+//	X-Artifact-Name:   safe single-component file name for the blob
+//	X-SHA256:          hex SHA-256 digest the client expects to send
 //
 // Optional: X-Size (decimal byte count; verified when present).
 //
@@ -32,7 +33,7 @@ import (
 // size are recorded in the token's file index and echoed in a JSON
 // response. On any failure — checksum mismatch, premature disconnect,
 // index error — the token's entire staging directory is purged and the
-// worker must re-stream every partition (fail-closed).
+// worker must re-stream every artifact (fail-closed).
 //
 // Auth: the token must belong to a lease that is already CONSUMED (i.e.
 // the worker verified it via /api/v1/tasks/verify first) and in CAPTURE
@@ -63,9 +64,9 @@ func (h *StreamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	partition := r.Header.Get("X-Partition-Name")
-	if !validName(partition) {
-		writeJSONError(w, "invalid partition name", http.StatusBadRequest)
+	artifact := r.Header.Get("X-Artifact-Name")
+	if !validName(artifact) {
+		writeJSONError(w, "invalid artifact name", http.StatusBadRequest)
 		return
 	}
 
@@ -84,7 +85,7 @@ func (h *StreamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		wantSize = n
 	}
 
-	src, err := h.Store.StagingPath(token, partition)
+	src, err := h.Store.StagingPath(token, artifact)
 	if err != nil {
 		writeJSONError(w, "forbidden", http.StatusForbidden)
 		return
@@ -113,7 +114,7 @@ func (h *StreamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			log.Printf("imaging: purge staging after failed stream: %v", perr)
 		}
 		if copyErr != nil {
-			log.Printf("imaging: stream %q aborted: %v", partition, copyErr)
+			log.Printf("imaging: stream %q aborted: %v", artifact, copyErr)
 			writeJSONError(w, "stream aborted", http.StatusBadRequest)
 			return
 		}
@@ -128,9 +129,9 @@ func (h *StreamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if hw.n == 0 {
-		// A zero-byte partition is never legitimate; fail closed.
+		// A zero-byte artifact is never legitimate; fail closed.
 		_ = h.Store.PurgeStaging(token)
-		writeJSONError(w, "empty partition", http.StatusBadRequest)
+		writeJSONError(w, "empty artifact", http.StatusBadRequest)
 		return
 	}
 
@@ -141,12 +142,12 @@ func (h *StreamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			log.Printf("imaging: purge staging after checksum mismatch: %v", perr)
 		}
 		log.Printf("imaging: checksum mismatch for %q: got %s/%d bytes, want %s/%d bytes",
-			partition, gotSum, hw.n, wantSum, wantSize)
+			artifact, gotSum, hw.n, wantSum, wantSize)
 		writeJSONError(w, "checksum mismatch", http.StatusBadRequest)
 		return
 	}
 
-	if err := h.Store.RecordStream(token, FileInfo{Name: partition, SHA256: gotSum, Size: hw.n}); err != nil {
+	if err := h.Store.RecordStream(token, FileInfo{Name: artifact, SHA256: gotSum, Size: hw.n}); err != nil {
 		_ = h.Store.PurgeStaging(token)
 		log.Printf("imaging: record stream for token: %v", err)
 		writeJSONError(w, "internal error", http.StatusInternalServerError)
@@ -157,7 +158,7 @@ func (h *StreamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"name":   partition,
+		"name":   artifact,
 		"sha256": gotSum,
 		"size":   hw.n,
 	})
@@ -281,8 +282,6 @@ func contentTypeFor(name string) string {
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".json":
 		return "application/json"
-	case ".sfdisk":
-		return "text/plain; charset=utf-8"
 	default:
 		return "application/octet-stream"
 	}

@@ -1,3 +1,0 @@
-#!/bin/sh
-# partclone.<fs> stub wrapper — delegates to partclone_stub.
-exec "$(dirname "$0")/partclone_stub" ext4 "$@"

@@ -1,5 +1,15 @@
 # US-005 Contract — Ephemeral BusyBox Initramfs Worker (`worker/rootfs/init`)
 
+> **Revision 2026-12-07 — whole-disk model (user-directed plan revision).**
+> A revision is now a **single whole-disk artifact** (`disk.img.zst`):
+> capture streams `dd | zstd` of the entire target block device; deploy
+> verifies the digest and writes the whole disk via `zstd -d | dd`. The
+> chunk-era artifacts (`disk_geometry.sfdisk`, per-partition
+> `<kpart>.<fstype>.img.zst` blobs) and the sfdisk/partclone tooling are
+> removed. Pre-pivot revisions are incompatible: the new worker fails closed
+> on them (§6/§8 — a manifest without exactly one `*.img.zst` entry);
+> operators must recapture. Recorded in progress.txt.
+
 This file is the **authoritative contract** for the worker init script. The
 test harness in `worker/test/` and the stub tools in `worker/test/stubs/`
 implement this contract mechanically. **Neither this file nor `worker/test/**`
@@ -17,10 +27,15 @@ Everything not explicitly marked *worker-implemented* is already present in
   environment: no persistent state, no networking daemon, no second chance.
 - Shell dialect: **POSIX sh only**. Shebang must stay `#!/bin/sh`. No bash
   arrays, no `[[ ]]`, no `local` (use uniquely-named globals), no process
-  substitution, no `pipefail` (busybox ash does not support it).
+  substitution. `set -o pipefail` **is** supported by busybox ash
+  (empirically verified) but is used only inside the capture/deploy streaming
+  subshells — never enable it globally (existing `sed | head` pipelines rely
+  on the default behavior). Re-verify in the production initramfs when
+  packaging lands (US-011).
 - Available real tools (bundled in the initramfs): `busybox` applets incl.
-  `sha256sum`, `zstd`, `curl`, `sfdisk`, `blkid`, `partclone.<fstype>`,
-  `udhcpc`, `reboot`. Packaging notes for these live in `progress.txt`.
+  `sha256sum`, `zstd`, `dd`, `curl`, `blkid`, `udhcpc`, `reboot`, plus
+  `ntfsfix` (CAPTURE NTFS guard) and `efibootmgr` (DEPLOY NVRAM guard).
+  Packaging notes for these live in `progress.txt`.
 - The script **always ends in `reboot -f`** (invariant: ephemeral worker).
   Task functions must `return` a status, never `exit`.
 
@@ -117,7 +132,7 @@ Implemented by plumbing helper `stream_blob <name> <file>`; the worker calls
 it, never hand-rolls the request:
 
 ```sh
-stream_blob disk_geometry.sfdisk "$LABM_SCRATCH_DIR/disk_geometry.sfdisk"
+stream_blob disk.img.zst "$LABM_SCRATCH_DIR/disk.img.zst"
 ```
 
 It computes `X-SHA256` (`sha256sum | cut -d' ' -f1`) and `X-Size`
@@ -126,7 +141,7 @@ It computes `X-SHA256` (`sha256sum | cut -d' ' -f1`) and `X-Size`
 ```sh
 curl -sf -X POST \
   -H "X-Lease-Token: $LABM_TOKEN" \
-  -H "X-Partition-Name: <name>" \
+  -H "X-Artifact-Name: <name>" \
   -H "X-SHA256: <hex>" -H "X-Size: <bytes>" \
   --data-binary "@<file>" \
   "$LABM_SERVER/api/v1/images/stream"
@@ -151,25 +166,26 @@ Unauthenticated, LAN-local. Used for the DEPLOY manifest and blobs.
 
 ## 6. Artifact naming & manifest rules
 
-A revision is a set of blobs under one prefix. Names are **self-describing**:
+A revision is **one whole-disk artifact** under one prefix:
 
 | Blob | Name | Notes |
 |---|---|---|
-| Disk geometry | `disk_geometry.sfdisk` | Raw `sfdisk -d` dump, streamed as plain bytes |
-| Partition blob | `<kpart>.<fstype>.img.zst` | e.g. `vda1.ext4.img.zst`; `<kpart>` = kernel name (basename of the resolved by-id target, e.g. `vda1`), `<fstype>` = `blkid` TYPE (ext4, ext2, fat32, ntfs, …) |
+| Whole-disk image | `disk.img.zst` | `zstd -c` output of the raw bytes of the entire target block device (`dd if=<disk>`). Stored and served verbatim |
 
-`manifest.json` (server-generated, US-004) has the shape:
+`manifest.json` (server-generated, US-004) has the shape — exactly one file
+entry for pivot-era revisions:
 
 ```json
 {"revision_id":"...","node_mac":"...","seq":1,
- "files":[{"name":"vda1.ext4.img.zst","sha256":"<hex>","size":123},
-          {"name":"disk_geometry.sfdisk","sha256":"<hex>","size":45}]}
+ "files":[{"name":"disk.img.zst","sha256":"<hex>","size":123}]}
 ```
 
-DEPLOY classification rule: a file named exactly `disk_geometry.sfdisk` is
-the geometry; every `*.img.zst` entry is a partition blob whose fstype is the
-component after the **last** `.` of the name with the `.img.zst` suffix
-stripped (`vda1.ext4.img.zst` → `ext4`). Empty/unknown fstype → fail closed.
+DEPLOY classification rule: the manifest must contain **exactly one** entry
+whose name ends in `.img.zst` (canonically `disk.img.zst`). Zero entries or
+more than one → fail closed. A manifest containing a `disk_geometry.sfdisk`
+entry also fails closed — that rejects pre-pivot revisions even when they
+hold a single partition blob (which would otherwise pass the count rule and
+corrupt a whole disk). Pre-pivot revisions are incompatible; recapture.
 
 File URLs: strip the filename from `artifacts.manifest` to get the prefix,
 then `GET $LABM_SERVER<prefix>/<name>`.
@@ -184,38 +200,40 @@ unquoted numbers alike — `size` is unquoted).
 Ordered steps; **any failure aborts the task** (plumbing reports complete(false)):
 
 1. Resolve target disk: `real=$(readlink -f "$LABM_BY_ID_DIR/$TARGET_DEV_ID")`.
-2. Enumerate partitions: glob `$LABM_BY_ID_DIR/$TARGET_DEV_ID-part*`; order by
-   the numeric suffix after `-part` (strip prefix, `sort -n`, rebuild).
-   **Zero partitions → fail.** For each partition, resolve its real path and
-   probe `fstype=$(blkid -s TYPE -o value <real>)`; **empty fstype → fail**
-   (probe all partitions before streaming anything).
-3. **NTFS dirty-bit guard (US-008).** For every partition whose probed fstype
-   is `ntfs`, run `ntfsfix -n <real>` (no-action: read-only, writes nothing)
-   and **fail closed** — with a descriptive, operator-actionable error — when:
+2. Enumerate partitions for **safety inspection only** (the NTFS guard, step
+   3): glob `$LABM_BY_ID_DIR/$TARGET_DEV_ID-part*`, order by numeric suffix.
+   **Zero partitions is fine** (superfloppy disks are legitimate — the clone
+   is faithful either way). There is no fstype probe gate: `dd` clones
+   whatever the disk holds.
+3. **NTFS dirty-bit guard (US-008).** For every enumerated partition, probe
+   `blkid -s TYPE -o value <real>`; for every partition whose type is `ntfs`,
+   run `ntfsfix -n <real>` (no-action: read-only, writes nothing) and **fail
+   closed** — with a descriptive, operator-actionable error — when:
    - the output reports the volume **dirty** or **hibernated** (the image would
      carry a broken Windows boot state into every lab session), or
    - `ntfsfix` exits non-zero / prints nothing usable (**state cannot be
      determined** — never guess), or
    - an NTFS partition is present but `ntfsfix` is **not bundled** (cannot
      verify cleanliness).
-   This runs **before** any geometry dump or stream. A clean NTFS volume (and
-   disks with no NTFS partitions at all) proceed unchanged.
-4. Dump geometry: `sfdisk -d <real> > "$LABM_SCRATCH_DIR/disk_geometry.sfdisk"`.
-5. Stream geometry: `stream_blob disk_geometry.sfdisk <that file>`.
-6. Per partition, in numeric order — **two-stage** (see deviation note):
-   - `partclone.<fstype> -c -s <part-real> -o - > "$SCRATCH/<kpart>.raw"`
-   - `zstd -c "$SCRATCH/<kpart>.raw" > "$SCRATCH/<kpart>.<fstype>.img.zst"`
-   - `rm -f "$SCRATCH/<kpart>.raw"` (free RAM early)
-   - `stream_blob <kpart>.<fstype>.img.zst <that file>`
+   This runs **before** any streaming. A clean NTFS volume (and disks with no
+   NTFS partitions at all) proceed unchanged.
+4. Clone the whole disk into scratch — **pipefail subshell** so a mid-stream
+   `dd` read error is never masked by `zstd`'s success (silent truncation):
 
-**Deliberate deviation from the PRD's literal `partclone | zstd` pipe:**
-busybox ash has no `pipefail`, so in `partclone … -o - | zstd -c > f` a
-mid-stream partclone failure would be masked by zstd's success and a truncated
-image would be promoted with a matching digest — silent corruption. The
-two-stage form produces byte-identical output (same digests, same names) and
-checks every stage explicitly. DEPLOY keeps the literal pipe (§8) because
-there the blobs are digest-pre-verified and the pipe's final command (partclone)
-is the one whose status matters. This deviation is recorded in progress.txt.
+   ```sh
+   (
+       set -o pipefail
+       dd if="$_target_real" bs=1M |
+           zstd -c > "$LABM_SCRATCH_DIR/disk.img.zst"
+   ) || return 1
+   ```
+
+5. `stream_blob disk.img.zst "$LABM_SCRATCH_DIR/disk.img.zst"`.
+
+**RAM note:** the compressed blob lives in RAM scratch before streaming, so
+the *compressed* size must fit. Heavily incompressible disks (e.g. fully
+encrypted volumes) can exceed RAM — a known limitation for US-011 packaging
+(candidates: streaming upload with on-the-fly digesting, or chunked capture).
 
 ## 8. DEPLOY pipeline (`task_deploy` — worker-implemented)
 
@@ -223,24 +241,33 @@ is the one whose status matters. This deviation is recorded in progress.txt.
 
 1. `MANIFEST_URL` must be non-empty (else fail — DEPLOY without a manifest).
 2. Fetch manifest: `curl -sf -o "$SCRATCH/manifest.json" "$LABM_SERVER$MANIFEST_URL"`.
-   Parse `files[]` (§6 recipe). No file entries → fail.
-3. For each entry: fetch `$LABM_SERVER<prefix>/<name>` into scratch, then
-   verify `sha256sum` and `wc -c` against the manifest values. **Any mismatch
-   or fetch failure → fail before any device write.**
-4. Geometry: `$SCRATCH/disk_geometry.sfdisk` must exist and be non-empty, then
-   `sfdisk --force <target-real> < "$SCRATCH/disk_geometry.sfdisk"`.
-5. Map blobs → target partitions: partition blobs sorted by name (C locale,
-   `LC_ALL=C sort`) against the target machine's `$BY_ID_DIR/<target>-part*`
-   entries ordered by numeric suffix. **Count mismatch → fail.** (Real-world
-   note: after `sfdisk --force` the kernel may need a partition-table re-read
-   before new `-part*` nodes appear; fixture-based verification uses stable
-   by-id entries — the packaging gap is documented in progress.txt.)
-6. Per mapped pair, in order:
-   `zstd -d -c "$SCRATCH/<blob>" | partclone.<fstype> -r -s - -o <part-real>`
-   (pipe status = partclone's, which is checked; blobs are digest-verified so
-   zstd cannot fail on valid input).
-7. **UEFI NVRAM boot-entry guard (US-008).** After every blob is restored, if
+   Parse `files[]` (§6 recipe). **Require exactly one `*.img.zst` entry and no
+   `disk_geometry.sfdisk` entry** — anything else → fail (pre-pivot
+   multi-blob revisions are incompatible with the whole-disk model).
+3. Fetch `$LABM_SERVER<prefix>/<name>` into scratch, then verify `sha256sum`
+   and `wc -c` against the manifest values. **Any mismatch or fetch failure
+   → fail before any device write.**
+4. Resolve target: `real=$(readlink -f "$LABM_BY_ID_DIR/$TARGET_DEV_ID")`
+   (plumbing already checked existence, §4 step 7).
+5. Write the whole disk — **pipefail subshell**: the blob is digest-verified
+   (zstd cannot fail on valid input), but pipefail makes that a guarantee
+   rather than an assumption — a `zstd` failure is never masked by `dd`'s
+   success, and `dd`'s own status (the write) is always checked:
+
+   ```sh
+   (
+       set -o pipefail
+       zstd -d -c "$LABM_SCRATCH_DIR/<blob>" |
+           dd of="$_target_real" bs=1M conv=fsync
+   ) || return 1
+   ```
+
+6. **UEFI NVRAM boot-entry guard (US-008).** After the whole-disk write, if
    the node booted via UEFI (`$LABM_EFI_DIR` exists):
+   - Enumerate the target's `$LABM_BY_ID_DIR/$TARGET_DEV_ID-part*` entries
+     (by numeric suffix). Real-world note: after a whole-disk write the
+     kernel may need a partition-table re-read before new `-part*` nodes
+     appear; the packaging gap is documented in progress.txt.
    - Locate the restored ESP: the first partition whose `blkid -s TYPE` is
      `vfat`; read its partition number and `blkid -s PARTUUID`.
    - Snapshot `efibootmgr -v` and **verify** that some NVRAM entry references
@@ -272,18 +299,13 @@ is the one whose status matters. This deviation is recorded in progress.txt.
 | verify network error or 403/non-2xx | reboot -f, **no complete** (lease invalid/consumed) |
 | Target disk absent after verify | complete(false) + reboot -f |
 | Unknown mode | complete(false) + reboot -f |
-| Zero partitions (CAPTURE) | complete(false) + reboot -f |
-| Unknown/empty fstype (CAPTURE) | complete(false) + reboot -f, before any stream |
-| NTFS dirty/hibernated, state undeterminable, or `ntfsfix` missing (CAPTURE) | complete(false) + reboot -f, **before geometry dump/stream**, with a descriptive error (§7 step 3) |
-| sfdisk dump failure (CAPTURE) | complete(false) + reboot -f |
-| partclone/zstd failure (CAPTURE) | complete(false) + reboot -f |
+| NTFS dirty/hibernated, state undeterminable, or `ntfsfix` missing (CAPTURE) | complete(false) + reboot -f, **before any streaming**, with a descriptive error (§7 step 3) |
+| dd/zstd clone failure (CAPTURE) | complete(false) + reboot -f |
 | Any stream failure | abort immediately: complete(false) + reboot -f |
-| Manifest missing/unparseable/empty (DEPLOY) | complete(false) + reboot -f |
+| Manifest missing/unparseable, not exactly one `*.img.zst` entry, or containing `disk_geometry.sfdisk` (DEPLOY) | complete(false) + reboot -f |
 | Artifact fetch/digest/size mismatch (DEPLOY) | complete(false) + reboot -f, **before any device write** |
-| Geometry missing/empty (DEPLOY) | complete(false) + reboot -f |
-| sfdisk apply failure / blob-partition count mismatch | complete(false) + reboot -f |
-| partclone restore failure | complete(false) + reboot -f |
-| NVRAM guard: no ESP found / `efibootmgr` missing / `--create` failure (DEPLOY, UEFI) | **non-fatal** — log WARNING, DEPLOY still succeeds (§8 step 7); operator falls back to the firmware boot menu |
+| zstd/dd whole-disk write failure (DEPLOY) | complete(false) + reboot -f |
+| NVRAM guard: no ESP found / `efibootmgr` missing / `--create` failure (DEPLOY, UEFI) | **non-fatal** — log WARNING, DEPLOY still succeeds (§8 step 6); operator falls back to the firmware boot menu |
 | complete() call itself fails | log warning + reboot -f (best effort) |
 
 ## 10. File ownership rules (binding for the implementing agent)

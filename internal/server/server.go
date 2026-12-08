@@ -53,13 +53,13 @@ type Server struct {
 // URL advertised to PXE clients via the labmanager.server kernel argument
 // (e.g. "http://10.0.0.1:8080"); when empty, the request's Host header is
 // used instead. imagingStore is the imaging store for streaming and serving
-// partition artifacts; it may be nil when imaging is not yet enabled.
+// artifact blobs; it may be nil when imaging is not yet enabled.
 func New(st nodeStore, img *imaging.Store, addr, serverURL string) *Server {
 	srv := &Server{
 		httpr: http.NewServeMux(),
 		srv: &http.Server{
 			Addr: addr,
-			// No ReadTimeout: CAPTURE uploads stream multi-GB partition
+			// No ReadTimeout: CAPTURE uploads stream multi-GB whole-disk
 			// blobs and must not be killed by a request-read deadline
 			// (the lab network is trusted; US-004). WriteTimeout is
 			// deliberately unset for the same reason on artifact serves.
@@ -274,8 +274,8 @@ type verifyRequest struct {
 //
 // Artifacts are absolute paths on this server (the worker resolves them
 // against the labmanager.server kernel argument). DEPLOY leases with an
-// attached revision advertise the revision manifest; the partition streams
-// and disk geometry it indexes are served by the images API (US-004) under
+// attached revision advertise the revision manifest; the whole-disk blob
+// it indexes is served by the images API (US-004) under
 // the same /api/v1/images/<lab>/<mac>/<rev>/ prefix. CAPTURE tasks pull
 // nothing, so their artifacts map is empty.
 type verifyResponse struct {
@@ -349,7 +349,7 @@ type completeRequest struct {
 // additionally orchestrates US-004 staging promotion:
 //
 //  1. Pre-flight: the token's staging area must hold at least one recorded
-//     partition; otherwise the request is rejected with 400 and NOTHING is
+//     artifact; otherwise the request is rejected with 400 and NOTHING is
 //     mutated (a capture of nothing is not a capture).
 //  2. store.CompleteTask commits lease/node/revision in one transaction
 //     and returns the new revision's id and seq.
@@ -386,7 +386,7 @@ func (s *Server) CompleteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Pre-flight for successful captures: require staged partitions
+	// Pre-flight for successful captures: require staged artifacts
 	// before anything is committed.
 	if *req.Success && s.imagingStore != nil {
 		lease, err := s.store.GetLease(r.Context(), req.Token)
@@ -397,7 +397,7 @@ func (s *Server) CompleteHandler(w http.ResponseWriter, r *http.Request) {
 		if lease.Mode == store.ModeCapture {
 			files, err := s.imagingStore.Files(req.Token)
 			if err != nil || len(files) == 0 {
-				writeJSONError(w, http.StatusBadRequest, "no staged partitions")
+				writeJSONError(w, http.StatusBadRequest, "no staged artifacts")
 				return
 			}
 		}
