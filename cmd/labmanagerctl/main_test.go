@@ -6,9 +6,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -17,6 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+	"github.com/svyourmom/labmanager/internal/imaging"
+	"github.com/svyourmom/labmanager/internal/inject"
 	"github.com/svyourmom/labmanager/internal/server"
 	"github.com/svyourmom/labmanager/internal/store"
 )
@@ -521,5 +528,206 @@ func TestSwitchUnknownLab(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "no-such-lab") {
 		t.Errorf("switch unknown lab: stderr missing lab id: %q", errOut)
+	}
+}
+
+// --- US-009: labmanagerctl inject ---
+
+// injectStubMounter is a minimal inject.Mounter for the CLI integration
+// server: the pipeline's storage layer runs for real while the mount is
+// stubbed (real-mount coverage lives in internal/inject's tests).
+type injectStubMounter struct{}
+
+func (injectStubMounter) Mount(context.Context, string) (inject.View, error) {
+	return injectStubView{}, nil
+}
+
+type injectStubView struct{}
+
+func (injectStubView) Stat(string) (fs.FileInfo, error) { return injectStubInfo{}, nil }
+
+func (injectStubView) WriteFile(_ string, r io.Reader, _ fs.FileMode) (int64, error) {
+	return io.Copy(io.Discard, r)
+}
+
+func (injectStubView) Close() error { return nil }
+
+type injectStubInfo struct{}
+
+func (injectStubInfo) Name() string       { return "stub" }
+func (injectStubInfo) Size() int64        { return 0 }
+func (injectStubInfo) Mode() fs.FileMode  { return 0o644 }
+func (injectStubInfo) ModTime() time.Time { return time.Time{} }
+func (injectStubInfo) IsDir() bool        { return false }
+func (injectStubInfo) Sys() any           { return nil }
+
+// newInjectServer boots an ephemeral labmanagerd with an imaging store and
+// a stubbed injector, returning the store, the imaging store, and the URL.
+func newInjectServer(t *testing.T, adminToken string) (*store.Store, *imaging.Store, string) {
+	t.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store open: %v", err)
+	}
+	img, err := imaging.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("imaging.New: %v", err)
+	}
+	srv := server.New(st, img, "127.0.0.1:0", "")
+	srv.EnableAdmin(adminToken)
+	srv.SetInjector(inject.New(img, st, injectStubMounter{}))
+	ts := httptest.NewServer(srv)
+	t.Cleanup(func() {
+		ts.Close()
+		st.Close()
+	})
+	return st, img, ts.URL
+}
+
+// seedImageRevision promotes one source revision for the fixture lab/node:
+// a zstd-compressed fake whole-disk image, exactly like a capture.
+func seedImageRevision(t *testing.T, st *store.Store, img *imaging.Store) {
+	t.Helper()
+	ctx := context.Background()
+	var zbuf bytes.Buffer
+	zw, err := zstd.NewWriter(&zbuf)
+	if err != nil {
+		t.Fatalf("zstd writer: %v", err)
+	}
+	if _, err := zw.Write([]byte("fake-whole-disk-image")); err != nil {
+		t.Fatalf("zstd write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zstd close: %v", err)
+	}
+	sum := sha256.Sum256(zbuf.Bytes())
+	tok := "cli-seed-token"
+	sp, err := img.StagingPath(tok, inject.ArtifactFile)
+	if err != nil {
+		t.Fatalf("StagingPath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(sp), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sp, zbuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := img.RecordStream(tok, imaging.FileInfo{
+		Name:   inject.ArtifactFile,
+		SHA256: hex.EncodeToString(sum[:]),
+		Size:   int64(zbuf.Len()),
+	}); err != nil {
+		t.Fatalf("RecordStream: %v", err)
+	}
+	rev, err := st.CreateRevision(ctx, testLabID, testMAC, "")
+	if err != nil {
+		t.Fatalf("CreateRevision: %v", err)
+	}
+	prom, err := img.Promote(tok, rev.ID, testLabID, testMAC, rev.Seq)
+	if err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if err := st.SetRevisionManifest(ctx, rev.ID, prom.ManifestSHA256); err != nil {
+		t.Fatalf("SetRevisionManifest: %v", err)
+	}
+}
+
+func TestInjectCommand(t *testing.T) {
+	st, img, url := newInjectServer(t, testAdminToken)
+	ctx := context.Background()
+	seedLabAndNode(t, st)
+	seedImageRevision(t, st, img)
+
+	payload := filepath.Join(t.TempDir(), "patch.conf")
+	if err := os.WriteFile(payload, []byte("patched\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// JSON output: inject seals revision seq 2.
+	out, _, code := runCLI(t, url, testAdminToken,
+		"--json", "inject", "--lab", testLabID, "--mac", testMAC,
+		"--src", payload, "--dest", "/etc/patched.conf")
+	if code != 0 {
+		t.Fatalf("inject --json: exit %d", code)
+	}
+	var res inject.Result
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("decode inject output: %v (out %q)", err, out)
+	}
+	if res.RevisionSeq != 2 {
+		t.Errorf("revision_seq = %d, want 2", res.RevisionSeq)
+	}
+	if res.Dest != "/etc/patched.conf" {
+		t.Errorf("dest = %q, want /etc/patched.conf", res.Dest)
+	}
+	if res.Artifact.Name != inject.ArtifactFile || res.Artifact.SHA256 == "" {
+		t.Errorf("artifact = %+v, want a hashed %s", res.Artifact, inject.ArtifactFile)
+	}
+
+	// Human output: a second injection seals seq 3 and prints the summary.
+	out, _, code = runCLI(t, url, testAdminToken,
+		"inject", "--lab", testLabID, "--mac", testMAC,
+		"--src", payload, "--dest", "/etc/patched.conf")
+	if code != 0 {
+		t.Fatalf("inject: exit %d", code)
+	}
+	if !strings.Contains(out, "revision seq 3") {
+		t.Errorf("inject output missing 'revision seq 3': %q", out)
+	}
+
+	revisions, err := st.ListRevisions(ctx, testMAC)
+	if err != nil {
+		t.Fatalf("ListRevisions: %v", err)
+	}
+	if len(revisions) != 3 {
+		t.Errorf("revision count = %d, want 3 (seed + two injects)", len(revisions))
+	}
+}
+
+func TestInjectMissingFlags(t *testing.T) {
+	_, _, url := newInjectServer(t, testAdminToken)
+	_, errOut, code := runCLI(t, url, testAdminToken,
+		"inject", "--lab", testLabID, "--mac", testMAC)
+	if code == 0 {
+		t.Fatal("inject without --src/--dest: exit 0, want non-zero")
+	}
+	if !strings.Contains(errOut, "usage") {
+		t.Errorf("stderr missing usage: %q", errOut)
+	}
+}
+
+func TestInjectSrcNotExist(t *testing.T) {
+	st, img, url := newInjectServer(t, testAdminToken)
+	seedLabAndNode(t, st)
+	seedImageRevision(t, st, img)
+
+	_, errOut, code := runCLI(t, url, testAdminToken,
+		"inject", "--lab", testLabID, "--mac", testMAC,
+		"--src", filepath.Join(t.TempDir(), "no-such-file"), "--dest", "/etc/x")
+	if code == 0 {
+		t.Fatal("inject with missing --src: exit 0, want non-zero")
+	}
+	if !strings.Contains(errOut, "no-such-file") {
+		t.Errorf("stderr missing file name: %q", errOut)
+	}
+}
+
+func TestInjectNoToken(t *testing.T) {
+	st, img, url := newInjectServer(t, testAdminToken)
+	seedLabAndNode(t, st)
+	seedImageRevision(t, st, img)
+
+	payload := filepath.Join(t.TempDir(), "patch.conf")
+	if err := os.WriteFile(payload, []byte("patched\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, errOut, code := runCLI(t, url, "",
+		"inject", "--lab", testLabID, "--mac", testMAC,
+		"--src", payload, "--dest", "/etc/patched.conf")
+	if code == 0 {
+		t.Fatal("inject without token: exit 0, want non-zero")
+	}
+	if !strings.Contains(errOut, "LABMANAGER_ADMIN_TOKEN") {
+		t.Errorf("stderr missing token hint: %q", errOut)
 	}
 }

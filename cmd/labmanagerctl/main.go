@@ -16,9 +16,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -82,6 +85,22 @@ type statusResponse struct {
 	Node         nodeJSON       `json:"node"`
 	Revisions    []revisionJSON `json:"revisions"`
 	PendingLease *leaseJSON     `json:"pending_lease"`
+}
+
+type artifactJSON struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+type injectResponse struct {
+	LabID          string       `json:"lab_id"`
+	NodeMAC        string       `json:"node_mac"`
+	RevisionID     string       `json:"revision_id"`
+	RevisionSeq    int          `json:"revision_seq"`
+	Dest           string       `json:"dest"`
+	Artifact       artifactJSON `json:"artifact"`
+	ManifestSHA256 string       `json:"manifest_sha256"`
 }
 
 type leaseResponse struct {
@@ -150,6 +169,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return cmdRollback(opts, stdout, rest)
 	case "switch":
 		return cmdSwitch(opts, stdout, rest)
+	case "inject":
+		return cmdInject(opts, stdout, rest)
 	case "status":
 		return cmdStatus(opts, stdout, rest)
 	default:
@@ -174,6 +195,12 @@ Commands:
   switch <lab_id> [--wake] [--ttl 30m]                 atomically re-arm every
                                                        node of a lab for DEPLOY
                                                        (--wake: WoL broadcast)
+  inject --lab LAB --mac MAC --src FILE --dest PATH    offline image patching:
+                                                       copy FILE into the node's
+                                                       latest disk image at
+                                                       DEST (absolute path;
+                                                       parent dir must exist),
+                                                       sealing a new revision
   status [<mac>]                                       list labs/nodes, or
                                                        node detail + revisions
 
@@ -484,6 +511,59 @@ func cmdSwitch(opts *options, stdout io.Writer, args []string) error {
 	return nil
 }
 
+// cmdInject implements offline image patching (US-009): the local file
+// --src is streamed to POST /api/v1/admin/inject, which clones the node's
+// latest revision, writes the file to --dest inside the disk image (parent
+// directory must exist), and seals the result as a new revision. The file's
+// permission bits travel with the upload as an octal form field.
+func cmdInject(opts *options, stdout io.Writer, args []string) error {
+	fs := flag.NewFlagSet("inject", flag.ContinueOnError)
+	fs.SetOutput(stdout)
+	lab := fs.String("lab", "", "target lab id")
+	mac := fs.String("mac", "", "target node MAC")
+	src := fs.String("src", "", "local file to inject")
+	dest := fs.String("dest", "", "absolute destination path inside the disk image")
+	fa, pos, err := splitFlags(args, map[string]bool{"lab": true, "mac": true, "src": true, "dest": true})
+	if err != nil {
+		return err
+	}
+	if err := fs.Parse(fa); err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return errors.New("inject: no positional arguments accepted")
+	}
+	if *lab == "" || *mac == "" || *src == "" || *dest == "" {
+		return errors.New("inject: usage: labmanagerctl inject --lab LAB --mac MAC --src FILE --dest PATH")
+	}
+	info, err := os.Stat(*src)
+	if err != nil {
+		return fmt.Errorf("src %s: %w", *src, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("src %s: must be a file, not a directory", *src)
+	}
+
+	var out injectResponse
+	// Patching a whole disk takes minutes for large images: drop the
+	// generic 30s client timeout for this one call.
+	c := opts.client()
+	c.http = &http.Client{}
+	if err := c.postMultipart(context.Background(), "/api/v1/admin/inject",
+		*src, *lab, *mac, *dest, info.Mode().Perm(), &out); err != nil {
+		return err
+	}
+	if opts.asJSON {
+		return writeJSON(stdout, out)
+	}
+	fmt.Fprintf(stdout, "Injected %s -> %s as revision seq %d\n", *src, out.Dest, out.RevisionSeq)
+	fmt.Fprintf(stdout, "  revision:        %s\n", out.RevisionID)
+	fmt.Fprintf(stdout, "  artifact:        %s (sha256 %s, %d bytes)\n", out.Artifact.Name, out.Artifact.SHA256, out.Artifact.Size)
+	fmt.Fprintf(stdout, "  manifest sha256: %s\n", out.ManifestSHA256)
+	fmt.Fprintln(stdout, "Deploy the node from this revision to apply the patch.")
+	return nil
+}
+
 func cmdStatus(opts *options, stdout io.Writer, args []string) error {
 	if len(args) > 1 {
 		return errors.New("status: usage: labmanagerctl status [<mac>]")
@@ -641,6 +721,91 @@ func (c *client) doJSON(ctx context.Context, method, path string, body, out any)
 			msg += " — start labmanagerd with LABMANAGER_ADMIN_TOKEN set"
 		}
 		return &apiError{Status: res.StatusCode, Msg: fmt.Sprintf("%s %s: %s", method, path, msg)}
+	}
+	if out != nil {
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("decode response: %w", err)
+		}
+	}
+	return nil
+}
+
+// postMultipart streams a local file to path as multipart/form-data with
+// the standard inject fields. The file content is streamed through a pipe
+// (never buffered whole in memory); mode is sent as octal src_mode because
+// multipart forms carry no permission bits. Non-2xx responses become
+// *apiError, matching doJSON's contract.
+func (c *client) postMultipart(ctx context.Context, path, file, labID, mac, dest string, mode fs.FileMode, out any) error {
+	f, err := os.Open(file)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", file, err)
+	}
+	defer f.Close()
+
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	go func() {
+		err := func() error {
+			defer mw.Close() // terminates the multipart body
+			for _, kv := range [][2]string{
+				{"lab_id", labID},
+				{"mac", mac},
+				{"dest", dest},
+				{"src_mode", fmt.Sprintf("%#o", mode)},
+			} {
+				if err := mw.WriteField(kv[0], kv[1]); err != nil {
+					return err
+				}
+			}
+			fw, err := mw.CreateFormFile("file", filepath.Base(file))
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(fw, f)
+			return err
+		}()
+		if err != nil {
+			pw.CloseWithError(err)
+			return
+		}
+		pw.Close()
+	}()
+
+	req, err := http.NewRequestWithContext(ctx, "POST", c.base+path, pr)
+	if err != nil {
+		pr.CloseWithError(err)
+		return err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		pr.CloseWithError(err)
+		return fmt.Errorf("connect to %s: %w (is labmanagerd running? check --server)", c.base, err)
+	}
+	defer res.Body.Close()
+
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		msg := strings.TrimSpace(string(data))
+		var env struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(data, &env) == nil && env.Error != "" {
+			msg = env.Error
+		}
+		switch res.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			msg += " — check --token / LABMANAGER_ADMIN_TOKEN"
+		case http.StatusServiceUnavailable:
+			msg += " — labmanagerd has no injector configured"
+		}
+		return &apiError{Status: res.StatusCode, Msg: fmt.Sprintf("POST %s: %s", path, msg)}
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {

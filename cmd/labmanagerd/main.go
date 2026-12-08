@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/svyourmom/labmanager/internal/imaging"
+	"github.com/svyourmom/labmanager/internal/inject"
 	"github.com/svyourmom/labmanager/internal/server"
 	"github.com/svyourmom/labmanager/internal/store"
 	"github.com/svyourmom/labmanager/internal/wol"
@@ -48,6 +49,11 @@ func main() {
 	// 255.255.255.255:9 unless labmanagerd runs with a restricted network
 	// namespace, in which case --wake reports per-node send failures.
 	srv.SetWakeSender(&wol.UDPSender{})
+
+	// Offline image patching (US-009): clone → mount → copy → recompress →
+	// new revision. Production mounter uses kernel loop devices; the server
+	// must run with the privileges mount(8) requires.
+	srv.SetInjector(inject.New(imgStore, s, inject.LoopMounter{}))
 
 	// Admin API (US-006): fail-closed — enabled only when
 	// LABMANAGER_ADMIN_TOKEN is set at startup.

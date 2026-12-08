@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/svyourmom/labmanager/internal/imaging"
+	"github.com/svyourmom/labmanager/internal/inject"
 	"github.com/svyourmom/labmanager/internal/ipxe"
 	"github.com/svyourmom/labmanager/internal/store"
 	"github.com/svyourmom/labmanager/internal/wol"
@@ -44,9 +45,10 @@ type Server struct {
 	srv          *http.Server
 	store        nodeStore
 	imagingStore *imaging.Store
-	serverURL    string     // public base URL advertised to workers; falls back to the request Host when empty
-	adminToken   string     // bearer token for /api/v1/admin; empty disables the admin API (fail-closed)
-	wakeSender   wol.Sender // WoL broadcaster for lab switching (US-007); nil refuses wake requests
+	serverURL    string          // public base URL advertised to workers; falls back to the request Host when empty
+	adminToken   string          // bearer token for /api/v1/admin; empty disables the admin API (fail-closed)
+	wakeSender   wol.Sender      // WoL broadcaster for lab switching (US-007); nil refuses wake requests
+	injector     *inject.Service // offline image patching (US-009); nil refuses inject requests
 }
 
 // New creates a new Server backed by the given store. serverURL is the base
@@ -89,6 +91,9 @@ func (s *Server) registerRoutes() {
 	s.httpr.HandleFunc("POST /api/v1/admin/leases", s.adminCreateLease)
 	// Lab switching (US-007).
 	s.httpr.HandleFunc("POST /api/v1/admin/switch", s.adminSwitchLab)
+	// Offline image patching (US-009). The route is always registered;
+	// requireAdmin and the nil-injector check fail closed.
+	s.httpr.HandleFunc("POST /api/v1/admin/inject", s.adminInject)
 	// Imaging endpoints (served when an imaging store is configured).
 	if s.imagingStore != nil {
 		streamH := &imaging.StreamHandler{

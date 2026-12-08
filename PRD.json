@@ -146,7 +146,7 @@
         "Functional test injects a file into an ext4 partition image and verifies manifest hash integrity and revision increment.",
         "Dev-environment note: /dev/loop* and the nbd module may be unavailable; if so, run the functional test inside a QEMU guest or via a fixture-based harness and record the approach in progress.txt."
       ],
-      "passes": false
+      "passes": true
     },
     {
       "id": "US-010",

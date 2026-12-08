@@ -449,3 +449,62 @@ verification output, and any environment deviations.
 - Notes: production initramfs must bundle real zstd + pipefail-capable ash
   — re-verify at US-011 packaging. Whole-disk capture size = full disk;
   delta sync (US-010) is the mitigation story, now over disk blobs.
+
+## 2026-12-07 — US-009: Offline Image Patching / labmanagerctl inject (merged, local run)
+- New internal/inject package: the pipeline is backend-agnostic through a
+  narrow Mounter/View interface. Request = {lab, mac, dest, src reader,
+  src mode}. Steps: GetNode + LatestRevision with lab-match checks →
+  verify the source disk.img.zst digest against the source manifest
+  (fail closed; no manifest = reject) → copy into a staging workspace
+  (inject-<hex> token) → decompress with klauspost/compress (pure Go; no
+  zstd-binary dependency on the server) → mount → validate --dest
+  (absolute, no "..", parent dir must already exist — no silent mkdir) →
+  write the file preserving the source's permission bits → close/flush →
+  recompress → SHA-256/size → CreateRevision(..., "") → RecordStream →
+  Promote (manifest-last/rollback semantics reused) → SetRevisionManifest
+  → purge staging. A single mutex serializes the pipeline so seq assignment
+  (max+1) stays sequential.
+- Mounters: LoopMounter (production) attaches the image via
+  losetup --find --show --partscan, skips ESP-like FAT partitions by blkid,
+  mounts the first non-FAT partition, and on View.Close unmounts + detaches
+  + removes the mountpoint. FixtureMounter (exported, documented test-only)
+  is a userspace go-diskfs (v1.9.4) mounter: it opens the image, finds the
+  first partition with a readable filesystem, and commits writes back into
+  the image file so the recompressed artifact really contains the patch.
+- Server: POST /api/v1/admin/inject (multipart: file + lab_id/mac/dest +
+  optional octal src_mode; multipart carries no mode bits, so the CLI sends
+  them explicitly, default 0644). requireAdmin fail-closed; route always
+  registered; nil injector → 503. Setter wiring follows the SetWakeSender
+  pattern; labmanagerd installs inject.New(imgStore, store, LoopMounter{}).
+  The endpoint is reusable by the US-012 drag-and-drop upload.
+- CLI: labmanagerctl inject --lab --mac --src --dest streams the local file
+  as multipart/form-data through an io.Pipe (never buffered whole); the
+  generic 30s client timeout is lifted for this one call (whole-disk
+  patching takes minutes). Usage text + --json wire shape added.
+- Failure semantics: the revision row is created only after the artifact is
+  finalized; a failure after that leaves an empty-manifest revision =
+  non-deployable (consistent with capture). Failures before it purge
+  staging and leave no trace.
+- AC5 fixture-harness approach (recorded as required): this environment has
+  NO /dev/loop* devices, no nbd module, and no package manager (no
+  qemu-nbd/sfdisk/parted/python3), so the real losetup path cannot be
+  exercised here — it is deferred to real hardware (US-011). The functional
+  test instead runs the FULL pipeline over a real MBR-partitioned ext4 disk
+  image built with go-diskfs and mounted through FixtureMounter: it injects
+  /etc/injected.conf (mode 0755), reopens the new revision's artifact, and
+  verifies content + permission bits inside the image, manifest hash
+  integrity against the recomputed artifact digest, revision increment
+  (seq+1), the untouched previous revision, and a clean staging area.
+- Tests: internal/inject unit tests (happy path incl. decompress round-trip
+  and staging purge, lab mismatch, unknown MAC, no revisions, corrupt source
+  artifact, missing source manifest, missing parent dir, validateDest table)
+  + the diskfs functional test; internal/server HTTP tests (401, 503,
+  missing fields/file, bad src_mode, unknown lab, 201 happy path with
+  on-disk + DB agreement); cmd/labmanagerctl integration tests (inject
+  --json seq 2, human output seq 3, missing flags, missing --src, no token).
+- Gates: make check (fmt+vet+test-race+shellcheck) green; gofmt -l clean;
+  jq empty PRD.json OK. New deps: github.com/diskfs/go-diskfs v1.9.4,
+  github.com/klauspost/compress v1.18.5 (go.mod/go.sum committed).
+- Notes: production inject needs labmanagerd to run as root (mount(8)) with
+  util-linux (losetup/blkid/mount) present — LoopMounter fails closed with a
+  clear error otherwise. Worker/worker gates untouched by this story.
