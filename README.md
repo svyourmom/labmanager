@@ -5,13 +5,14 @@
 > ⚠️ **Pre-alpha — this project is NOT usable yet.** labmanager is being built
 > in the open, one user story at a time, against a public backlog. Most of
 > the feature list below is still aspirational. Current progress:
-> **9 / 12 stories complete** (the internal state store, the fail-closed
+> **10 / 12 stories complete** (the internal state store, the fail-closed
 > iPXE boot endpoint, the one-shot lease verify/complete API, the
 > revision storage engine with manifest checksums, the ephemeral
 > BusyBox initramfs worker, the `labmanagerctl` operator CLI, atomic
 > WoL-backed lab switching, the UEFI NVRAM + Windows dirty-bit
-> capture/deploy guardrails, and offline image injection — nothing
-> user-facing works end-to-end yet). Track progress via the
+> capture/deploy guardrails, offline image injection, and 4 MiB
+> fixed-chunk delta sync — nodes still cannot PXE-boot end-to-end, so
+> nothing user-facing works yet). Track progress via the
 > [story issues](https://github.com/svyourmom/labmanager/issues?q=label%3Astory).
 
 Bare-metal lab state manager: snapshot and restore per-node disk images across a
@@ -36,7 +37,7 @@ manual flash-drive provisioning.
 | Wake-on-LAN lab group switching | US-007 | ✅ ready *(atomic switch + WoL broadcast)* |
 | UEFI NVRAM + Windows dirty-bit guardrails | US-008 | ✅ ready *(NTFS dirty-bit capture guard + efibootmgr NVRAM restore; fixture-verified)* |
 | Offline image injection (`labmanagerctl inject`) | US-009 | ✅ ready *(clone → mount → patch → new revision; loop mounts on hardware, fixture-verified pipeline)* |
-| 4 MiB fixed-chunk delta sync (`zstd --patch-from`) | US-010 | 📋 planned |
+| 4 MiB fixed-chunk delta sync (`zstd --patch-from`) | US-010 | ✅ ready *(chunk-indexed manifests; `delta-patch` / `delta-rebuild`; zstd CLI required)* |
 | Embedded TFTP server + single-container packaging | US-011 | 📋 planned |
 | Embedded Web UI (dashboard, arming, inject upload) | US-012 | 📋 planned |
 
@@ -67,8 +68,8 @@ make build               # bin/labmanagerd + bin/labmanagerctl
 make check               # per-story gates: vet + test + shellcheck
 ```
 
-Note: until the stories below land, the built binaries are placeholders —
-there is no working server or CLI yet.
+Note: the server and CLI are functional, but nodes cannot PXE-boot
+end-to-end yet — the embedded TFTP server lands with US-011.
 
 ## Repository layout (planned)
 

@@ -162,6 +162,10 @@ func (m *mockStore) ListRevisions(_ context.Context, _ string) ([]*store.Revisio
 	return nil, fmt.Errorf("mockStore: admin API unused in these tests")
 }
 
+func (m *mockStore) CreateRevision(_ context.Context, _, _, _ string) (*store.Revision, error) {
+	return nil, fmt.Errorf("mockStore: admin API unused in these tests")
+}
+
 func (m *mockStore) SwitchLab(_ context.Context, _ string, _, _ time.Time) (*store.SwitchResult, error) {
 	return nil, fmt.Errorf("mockStore: admin API unused in these tests")
 }

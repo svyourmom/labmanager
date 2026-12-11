@@ -11,17 +11,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -103,6 +105,18 @@ type injectResponse struct {
 	ManifestSHA256 string       `json:"manifest_sha256"`
 }
 
+type deltaRebuildResponse struct {
+	LabID          string       `json:"lab_id"`
+	NodeMAC        string       `json:"node_mac"`
+	RevisionID     string       `json:"revision_id"`
+	RevisionSeq    int          `json:"revision_seq"`
+	BaseSeq        int          `json:"base_seq"`
+	Artifact       artifactJSON `json:"artifact"`
+	ManifestSHA256 string       `json:"manifest_sha256"`
+	RawSHA256      string       `json:"raw_sha256"`
+	RawSize        int64        `json:"raw_size"`
+}
+
 type leaseResponse struct {
 	Lease     leaseJSON `json:"lease"`
 	NodeState string    `json:"node_state"`
@@ -171,6 +185,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return cmdSwitch(opts, stdout, rest)
 	case "inject":
 		return cmdInject(opts, stdout, rest)
+	case "delta-patch":
+		return cmdDeltaPatch(opts, stdout, rest)
+	case "delta-rebuild":
+		return cmdDeltaRebuild(opts, stdout, rest)
 	case "status":
 		return cmdStatus(opts, stdout, rest)
 	default:
@@ -201,6 +219,14 @@ Commands:
                                                        DEST (absolute path;
                                                        parent dir must exist),
                                                        sealing a new revision
+  delta-patch --lab LAB --mac MAC --base SEQ --target  generate the zstd patch
+              SEQ --out FILE                           payload between two
+                                                       revisions (4 MiB chunk
+                                                       delta, US-010)
+  delta-rebuild --lab LAB --mac MAC --base SEQ --patch apply a patch to the
+                FILE --expected-sha SHA [--patch-sha   base revision
+                SHA]                                   server-side, sealing a
+                                                       new revision
   status [<mac>]                                       list labs/nodes, or
                                                        node detail + revisions
 
@@ -549,8 +575,13 @@ func cmdInject(opts *options, stdout io.Writer, args []string) error {
 	// generic 30s client timeout for this one call.
 	c := opts.client()
 	c.http = &http.Client{}
-	if err := c.postMultipart(context.Background(), "/api/v1/admin/inject",
-		*src, *lab, *mac, *dest, info.Mode().Perm(), &out); err != nil {
+	fields := [][2]string{
+		{"lab_id", *lab},
+		{"mac", *mac},
+		{"dest", *dest},
+		{"src_mode", fmt.Sprintf("%#o", info.Mode().Perm())},
+	}
+	if err := c.postMultipart(context.Background(), "/api/v1/admin/inject", *src, fields, &out); err != nil {
 		return err
 	}
 	if opts.asJSON {
@@ -559,6 +590,186 @@ func cmdInject(opts *options, stdout io.Writer, args []string) error {
 	fmt.Fprintf(stdout, "Injected %s -> %s as revision seq %d\n", *src, out.Dest, out.RevisionSeq)
 	fmt.Fprintf(stdout, "  revision:        %s\n", out.RevisionID)
 	fmt.Fprintf(stdout, "  artifact:        %s (sha256 %s, %d bytes)\n", out.Artifact.Name, out.Artifact.SHA256, out.Artifact.Size)
+	fmt.Fprintf(stdout, "  manifest sha256: %s\n", out.ManifestSHA256)
+	fmt.Fprintln(stdout, "Deploy the node from this revision to apply the patch.")
+	return nil
+}
+
+// cmdDeltaPatch generates a zstd --patch-from differential payload between
+// two revisions (US-010) and writes it to --out, verifying the streamed
+// bytes against the server-reported X-Patch-Sha256. The target's raw
+// SHA-256 (X-Target-Raw-Sha256) is printed because delta-rebuild needs it
+// as --expected-sha.
+func cmdDeltaPatch(opts *options, stdout io.Writer, args []string) error {
+	fs := flag.NewFlagSet("delta-patch", flag.ContinueOnError)
+	fs.SetOutput(stdout)
+	lab := fs.String("lab", "", "lab id")
+	mac := fs.String("mac", "", "node MAC")
+	base := fs.Int("base", 0, "base revision seq")
+	target := fs.Int("target", 0, "target revision seq")
+	out := fs.String("out", "", "patch file to write")
+	fa, pos, err := splitFlags(args, map[string]bool{"lab": true, "mac": true, "base": true, "target": true, "out": true})
+	if err != nil {
+		return err
+	}
+	if err := fs.Parse(fa); err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return errors.New("delta-patch: no positional arguments accepted")
+	}
+	if *lab == "" || *mac == "" || *out == "" || *base < 1 || *target < 1 {
+		return errors.New("delta-patch: usage: labmanagerctl delta-patch --lab LAB --mac MAC --base SEQ --target SEQ --out FILE")
+	}
+
+	body, err := json.Marshal(struct {
+		LabID  string `json:"lab_id"`
+		MAC    string `json:"mac"`
+		Base   int    `json:"base"`
+		Target int    `json:"target"`
+	}{*lab, *mac, *base, *target})
+	if err != nil {
+		return err
+	}
+	c := opts.client()
+	// Generating a patch decompresses two whole disk images: drop the
+	// generic 30s client timeout for this one call.
+	c.http = &http.Client{}
+
+	req, err := http.NewRequestWithContext(context.Background(), "POST",
+		c.base+"/api/v1/admin/delta/generate", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("connect to %s: %w (is labmanagerd running? check --server)", c.base, err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return apiErrorFromRes(res, "POST", "/api/v1/admin/delta/generate")
+	}
+
+	// Stream the patch to --out while hashing it; the server's
+	// X-Patch-Sha256 header is the verification anchor.
+	f, err := os.Create(*out)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", *out, err)
+	}
+	h := sha256.New()
+	n, err := io.Copy(f, io.TeeReader(res.Body, h))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("write %s: %w", *out, err)
+	}
+	gotSHA := hex.EncodeToString(h.Sum(nil))
+	wantSHA := res.Header.Get("X-Patch-Sha256")
+	if gotSHA != wantSHA {
+		return fmt.Errorf("patch digest mismatch: server said %s, download is %s (delete %s and retry)", wantSHA, gotSHA, *out)
+	}
+
+	meta := struct {
+		PatchPath       string `json:"patch_path"`
+		PatchSHA256     string `json:"patch_sha256"`
+		PatchSize       int64  `json:"patch_size"`
+		BaseSeq         int    `json:"base_seq"`
+		TargetSeq       int    `json:"target_seq"`
+		ChangedChunks   int    `json:"changed_chunks"`
+		TotalChunks     int    `json:"total_chunks"`
+		ChangedBytes    int64  `json:"changed_bytes"`
+		TargetRawSHA256 string `json:"target_raw_sha256"`
+		TargetRawSize   int64  `json:"target_raw_size"`
+	}{
+		PatchPath:       *out,
+		PatchSHA256:     gotSHA,
+		PatchSize:       n,
+		BaseSeq:         headerInt(res, "X-Base-Seq"),
+		TargetSeq:       headerInt(res, "X-Target-Seq"),
+		ChangedChunks:   headerInt(res, "X-Changed-Chunks"),
+		TotalChunks:     headerInt(res, "X-Total-Chunks"),
+		ChangedBytes:    headerInt64(res, "X-Changed-Bytes"),
+		TargetRawSHA256: res.Header.Get("X-Target-Raw-Sha256"),
+		TargetRawSize:   headerInt64(res, "X-Target-Raw-Size"),
+	}
+	if opts.asJSON {
+		return writeJSON(stdout, meta)
+	}
+	fmt.Fprintf(stdout, "Patch written to %s (%d bytes, sha256 %s)\n", *out, meta.PatchSize, meta.PatchSHA256)
+	fmt.Fprintf(stdout, "  revisions:       seq %d -> seq %d\n", meta.BaseSeq, meta.TargetSeq)
+	fmt.Fprintf(stdout, "  changed chunks:  %d of %d (%d bytes)\n", meta.ChangedChunks, meta.TotalChunks, meta.ChangedBytes)
+	fmt.Fprintf(stdout, "  target raw:      %d bytes, sha256 %s\n", meta.TargetRawSize, meta.TargetRawSHA256)
+	fmt.Fprintln(stdout, "Rebuild server-side with:")
+	fmt.Fprintf(stdout, "  labmanagerctl delta-rebuild --lab %s --mac %s --base %d --patch %s --expected-sha %s\n",
+		*lab, *mac, meta.BaseSeq, *out, meta.TargetRawSHA256)
+	return nil
+}
+
+// cmdDeltaRebuild applies a local patch file to the base revision
+// server-side (US-010) and seals the reconstruction as a new revision. The
+// server verifies the reconstruction against --expected-sha before
+// creating the revision row, so a wrong base or corrupt patch fails closed.
+func cmdDeltaRebuild(opts *options, stdout io.Writer, args []string) error {
+	fs := flag.NewFlagSet("delta-rebuild", flag.ContinueOnError)
+	fs.SetOutput(stdout)
+	lab := fs.String("lab", "", "lab id")
+	mac := fs.String("mac", "", "node MAC")
+	base := fs.Int("base", 0, "base revision seq")
+	patch := fs.String("patch", "", "local patch file (from delta-patch --out)")
+	expected := fs.String("expected-sha", "", "SHA-256 of the reconstructed raw image (from delta-patch output)")
+	patchSHA := fs.String("patch-sha", "", "SHA-256 of the patch file (optional; verified when given)")
+	fa, pos, err := splitFlags(args, map[string]bool{"lab": true, "mac": true, "base": true, "patch": true, "expected-sha": true, "patch-sha": true})
+	if err != nil {
+		return err
+	}
+	if err := fs.Parse(fa); err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return errors.New("delta-rebuild: no positional arguments accepted")
+	}
+	if *lab == "" || *mac == "" || *patch == "" || *expected == "" || *base < 1 {
+		return errors.New("delta-rebuild: usage: labmanagerctl delta-rebuild --lab LAB --mac MAC --base SEQ --patch FILE --expected-sha SHA [--patch-sha SHA]")
+	}
+	info, err := os.Stat(*patch)
+	if err != nil {
+		return fmt.Errorf("patch %s: %w", *patch, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("patch %s: must be a file, not a directory", *patch)
+	}
+
+	fields := [][2]string{
+		{"lab_id", *lab},
+		{"mac", *mac},
+		{"base", strconv.Itoa(*base)},
+		{"expected_sha256", *expected},
+	}
+	if *patchSHA != "" {
+		fields = append(fields, [2]string{"patch_sha256", *patchSHA})
+	}
+
+	var out deltaRebuildResponse
+	// Rebuilding decompresses and recompresses whole disk images: drop the
+	// generic 30s client timeout for this one call.
+	c := opts.client()
+	c.http = &http.Client{}
+	if err := c.postMultipart(context.Background(), "/api/v1/admin/delta/rebuild",
+		*patch, fields, &out); err != nil {
+		return err
+	}
+	if opts.asJSON {
+		return writeJSON(stdout, out)
+	}
+	fmt.Fprintf(stdout, "Rebuilt as revision seq %d (base seq %d)\n", out.RevisionSeq, out.BaseSeq)
+	fmt.Fprintf(stdout, "  revision:        %s\n", out.RevisionID)
+	fmt.Fprintf(stdout, "  artifact:        %s (sha256 %s, %d bytes)\n", out.Artifact.Name, out.Artifact.SHA256, out.Artifact.Size)
+	fmt.Fprintf(stdout, "  raw image:       %d bytes, sha256 %s\n", out.RawSize, out.RawSHA256)
 	fmt.Fprintf(stdout, "  manifest sha256: %s\n", out.ManifestSHA256)
 	fmt.Fprintln(stdout, "Deploy the node from this revision to apply the patch.")
 	return nil
@@ -702,25 +913,12 @@ func (c *client) doJSON(ctx context.Context, method, path string, body, out any)
 	}
 	defer res.Body.Close()
 
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return apiErrorFromRes(res, method, path)
+	}
 	data, err := io.ReadAll(res.Body)
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
-	}
-	if res.StatusCode < 200 || res.StatusCode > 299 {
-		msg := strings.TrimSpace(string(data))
-		var env struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(data, &env) == nil && env.Error != "" {
-			msg = env.Error
-		}
-		switch res.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			msg += " — check --token / LABMANAGER_ADMIN_TOKEN"
-		case http.StatusServiceUnavailable:
-			msg += " — start labmanagerd with LABMANAGER_ADMIN_TOKEN set"
-		}
-		return &apiError{Status: res.StatusCode, Msg: fmt.Sprintf("%s %s: %s", method, path, msg)}
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -730,12 +928,48 @@ func (c *client) doJSON(ctx context.Context, method, path string, body, out any)
 	return nil
 }
 
-// postMultipart streams a local file to path as multipart/form-data with
-// the standard inject fields. The file content is streamed through a pipe
-// (never buffered whole in memory); mode is sent as octal src_mode because
-// multipart forms carry no permission bits. Non-2xx responses become
+// apiErrorFromRes converts a non-2xx API response into *apiError, extracting
+// the server's JSON error envelope and appending operator hints for the
+// common failure modes. The response body is consumed.
+func apiErrorFromRes(res *http.Response, method, path string) error {
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+	msg := strings.TrimSpace(string(data))
+	var env struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(data, &env) == nil && env.Error != "" {
+		msg = env.Error
+	}
+	switch res.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		msg += " — check --token / LABMANAGER_ADMIN_TOKEN"
+	case http.StatusServiceUnavailable:
+		msg += " — check labmanagerd is configured (LABMANAGER_ADMIN_TOKEN, imaging store)"
+	}
+	return &apiError{Status: res.StatusCode, Msg: fmt.Sprintf("%s %s: %s", method, path, msg)}
+}
+
+// headerInt parses an integer-valued response header; a missing or
+// non-numeric header yields 0 (the header is informational metadata).
+func headerInt(res *http.Response, name string) int {
+	v, _ := strconv.Atoi(res.Header.Get(name))
+	return v
+}
+
+// headerInt64 is headerInt for 64-bit header values (byte counts).
+func headerInt64(res *http.Response, name string) int64 {
+	v, _ := strconv.ParseInt(res.Header.Get(name), 10, 64)
+	return v
+}
+
+// postMultipart streams a local file to path as multipart/form-data with the
+// given text fields followed by a "file" part. The file content is streamed
+// through a pipe (never buffered whole in memory). Non-2xx responses become
 // *apiError, matching doJSON's contract.
-func (c *client) postMultipart(ctx context.Context, path, file, labID, mac, dest string, mode fs.FileMode, out any) error {
+func (c *client) postMultipart(ctx context.Context, path, file string, fields [][2]string, out any) error {
 	f, err := os.Open(file)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", file, err)
@@ -747,12 +981,7 @@ func (c *client) postMultipart(ctx context.Context, path, file, labID, mac, dest
 	go func() {
 		err := func() error {
 			defer mw.Close() // terminates the multipart body
-			for _, kv := range [][2]string{
-				{"lab_id", labID},
-				{"mac", mac},
-				{"dest", dest},
-				{"src_mode", fmt.Sprintf("%#o", mode)},
-			} {
+			for _, kv := range fields {
 				if err := mw.WriteField(kv[0], kv[1]); err != nil {
 					return err
 				}
@@ -787,25 +1016,12 @@ func (c *client) postMultipart(ctx context.Context, path, file, labID, mac, dest
 	}
 	defer res.Body.Close()
 
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return apiErrorFromRes(res, "POST", path)
+	}
 	data, err := io.ReadAll(res.Body)
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
-	}
-	if res.StatusCode < 200 || res.StatusCode > 299 {
-		msg := strings.TrimSpace(string(data))
-		var env struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(data, &env) == nil && env.Error != "" {
-			msg = env.Error
-		}
-		switch res.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			msg += " — check --token / LABMANAGER_ADMIN_TOKEN"
-		case http.StatusServiceUnavailable:
-			msg += " — labmanagerd has no injector configured"
-		}
-		return &apiError{Status: res.StatusCode, Msg: fmt.Sprintf("POST %s: %s", path, msg)}
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {

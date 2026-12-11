@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/svyourmom/labmanager/internal/delta"
 	"github.com/svyourmom/labmanager/internal/imaging"
 	"github.com/svyourmom/labmanager/internal/inject"
 	"github.com/svyourmom/labmanager/internal/server"
@@ -729,5 +731,320 @@ func TestInjectNoToken(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "LABMANAGER_ADMIN_TOKEN") {
 		t.Errorf("stderr missing token hint: %q", errOut)
+	}
+}
+
+// --- US-010 CLI tests: delta-patch / delta-rebuild against an ephemeral server.
+
+// requireZstdCLI skips the test when the zstd CLI (a hard dependency of
+// differential sync) is not available.
+func requireZstdCLI(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("zstd"); err != nil {
+		t.Skipf("zstd CLI not available: %v", err)
+	}
+}
+
+// sha256Hex returns the hex-encoded SHA-256 of b.
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// seedChunkedRevision promotes one revision of the fixture node whose
+// artifact carries a 4 MiB chunk map, exactly like a capture through the
+// US-010 pipeline.
+func seedChunkedRevision(t *testing.T, st *store.Store, img *imaging.Store, raw []byte, tok string) {
+	t.Helper()
+	var zbuf bytes.Buffer
+	zw, err := zstd.NewWriter(&zbuf)
+	if err != nil {
+		t.Fatalf("zstd writer: %v", err)
+	}
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatalf("zstd write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zstd close: %v", err)
+	}
+	sum := sha256.Sum256(zbuf.Bytes())
+	sp, err := img.StagingPath(tok, inject.ArtifactFile)
+	if err != nil {
+		t.Fatalf("StagingPath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(sp), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sp, zbuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	acc := delta.NewAccumulator()
+	acc.Write(raw)
+	rawSize, chunks := acc.Result()
+	if err := delta.WriteSidecar(filepath.Dir(sp), rawSize, chunks); err != nil {
+		t.Fatalf("WriteSidecar: %v", err)
+	}
+	if err := img.RecordStream(tok, imaging.FileInfo{
+		Name:   inject.ArtifactFile,
+		SHA256: hex.EncodeToString(sum[:]),
+		Size:   int64(zbuf.Len()),
+	}); err != nil {
+		t.Fatalf("RecordStream: %v", err)
+	}
+	rev, err := st.CreateRevision(context.Background(), testLabID, testMAC, "")
+	if err != nil {
+		t.Fatalf("CreateRevision: %v", err)
+	}
+	prom, err := img.Promote(tok, rev.ID, testLabID, testMAC, rev.Seq)
+	if err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if err := st.SetRevisionManifest(context.Background(), rev.ID, prom.ManifestSHA256); err != nil {
+		t.Fatalf("SetRevisionManifest: %v", err)
+	}
+}
+
+// deltaCLIImages returns two whole-disk images (4 MiB + 128 KiB each);
+// target differs from base in a 128 KiB region straddling the chunk
+// boundary, so exactly both chunks report as changed.
+func deltaCLIImages(t *testing.T) (base, target []byte) {
+	t.Helper()
+	const size = (4 << 20) + (128 << 10)
+	base = make([]byte, size)
+	if _, err := cryptorand.Read(base); err != nil {
+		t.Fatal(err)
+	}
+	target = make([]byte, size)
+	copy(target, base)
+	const span = 64 << 10
+	start := (4 << 20) - span
+	if _, err := cryptorand.Read(target[start : start+2*span]); err != nil {
+		t.Fatal(err)
+	}
+	return base, target
+}
+
+// deltaPatchMeta mirrors the JSON metadata delta-patch prints with --json.
+type deltaPatchMeta struct {
+	PatchPath       string `json:"patch_path"`
+	PatchSHA256     string `json:"patch_sha256"`
+	PatchSize       int64  `json:"patch_size"`
+	BaseSeq         int    `json:"base_seq"`
+	TargetSeq       int    `json:"target_seq"`
+	ChangedChunks   int    `json:"changed_chunks"`
+	TotalChunks     int    `json:"total_chunks"`
+	ChangedBytes    int64  `json:"changed_bytes"`
+	TargetRawSHA256 string `json:"target_raw_sha256"`
+	TargetRawSize   int64  `json:"target_raw_size"`
+}
+
+func TestDeltaPatchCommand(t *testing.T) {
+	requireZstdCLI(t)
+	st, img, url := newInjectServer(t, testAdminToken)
+	seedLabAndNode(t, st)
+	base, target := deltaCLIImages(t)
+	seedChunkedRevision(t, st, img, base, "cli-delta-patch-base")
+	seedChunkedRevision(t, st, img, target, "cli-delta-patch-target")
+
+	patchPath := filepath.Join(t.TempDir(), "delta.patch")
+
+	// JSON output: patch metadata consistent with the written file.
+	out, _, code := runCLI(t, url, testAdminToken, "--json", "delta-patch",
+		"--lab", testLabID, "--mac", testMAC, "--base", "1", "--target", "2", "--out", patchPath)
+	if code != 0 {
+		t.Fatalf("delta-patch --json: exit %d\n%s", code, out)
+	}
+	var meta deltaPatchMeta
+	if err := json.Unmarshal([]byte(out), &meta); err != nil {
+		t.Fatalf("decode delta-patch output: %v\noutput: %s", err, out)
+	}
+	patch, err := os.ReadFile(patchPath)
+	if err != nil {
+		t.Fatalf("read patch file: %v", err)
+	}
+	if meta.PatchSHA256 != sha256Hex(patch) {
+		t.Errorf("patch_sha256 = %q, want sha256 of the written file %q", meta.PatchSHA256, sha256Hex(patch))
+	}
+	if meta.PatchSize != int64(len(patch)) {
+		t.Errorf("patch_size = %d, want %d", meta.PatchSize, len(patch))
+	}
+	if meta.BaseSeq != 1 || meta.TargetSeq != 2 {
+		t.Errorf("seqs = %d -> %d, want 1 -> 2", meta.BaseSeq, meta.TargetSeq)
+	}
+	if meta.TargetRawSHA256 != sha256Hex(target) {
+		t.Errorf("target_raw_sha256 = %q, want %q", meta.TargetRawSHA256, sha256Hex(target))
+	}
+	if meta.TargetRawSize != int64(len(target)) {
+		t.Errorf("target_raw_size = %d, want %d", meta.TargetRawSize, len(target))
+	}
+	if meta.ChangedChunks != 2 || meta.TotalChunks != 2 {
+		t.Errorf("changed/total chunks = %d/%d, want 2/2", meta.ChangedChunks, meta.TotalChunks)
+	}
+
+	// Human output: the summary plus the ready-to-run rebuild command.
+	out, _, code = runCLI(t, url, testAdminToken, "delta-patch",
+		"--lab", testLabID, "--mac", testMAC, "--base", "1", "--target", "2", "--out", patchPath)
+	if code != 0 {
+		t.Fatalf("delta-patch: exit %d\n%s", code, out)
+	}
+	for _, want := range []string{"Patch written to", "seq 1 -> seq 2", "delta-rebuild", sha256Hex(target)} {
+		if !strings.Contains(out, want) {
+			t.Errorf("delta-patch output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestDeltaRebuildCommand(t *testing.T) {
+	requireZstdCLI(t)
+	st, img, url := newInjectServer(t, testAdminToken)
+	seedLabAndNode(t, st)
+	base, target := deltaCLIImages(t)
+	seedChunkedRevision(t, st, img, base, "cli-delta-rb-base")
+	seedChunkedRevision(t, st, img, target, "cli-delta-rb-target")
+
+	patchPath := filepath.Join(t.TempDir(), "delta.patch")
+	out, _, code := runCLI(t, url, testAdminToken, "--json", "delta-patch",
+		"--lab", testLabID, "--mac", testMAC, "--base", "1", "--target", "2", "--out", patchPath)
+	if code != 0 {
+		t.Fatalf("delta-patch: exit %d\n%s", code, out)
+	}
+	var meta deltaPatchMeta
+	if err := json.Unmarshal([]byte(out), &meta); err != nil {
+		t.Fatalf("decode delta-patch output: %v\noutput: %s", err, out)
+	}
+
+	// JSON output: the rebuild seals revision seq 3.
+	out, _, code = runCLI(t, url, testAdminToken, "--json", "delta-rebuild",
+		"--lab", testLabID, "--mac", testMAC, "--base", "1",
+		"--patch", patchPath, "--expected-sha", meta.TargetRawSHA256)
+	if code != 0 {
+		t.Fatalf("delta-rebuild --json: exit %d\n%s", code, out)
+	}
+	var res deltaRebuildResponse
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("decode delta-rebuild output: %v\noutput: %s", err, out)
+	}
+	if res.RevisionSeq != 3 || res.BaseSeq != 1 {
+		t.Errorf("seqs = base %d -> new %d, want base 1 -> new 3", res.BaseSeq, res.RevisionSeq)
+	}
+	if res.RawSHA256 != sha256Hex(target) || res.RawSize != int64(len(target)) {
+		t.Errorf("raw = %d bytes sha %q, want %d bytes sha %q",
+			res.RawSize, res.RawSHA256, len(target), sha256Hex(target))
+	}
+
+	// Human output: a second rebuild seals seq 4 and prints the summary.
+	out, _, code = runCLI(t, url, testAdminToken, "delta-rebuild",
+		"--lab", testLabID, "--mac", testMAC, "--base", "1",
+		"--patch", patchPath, "--expected-sha", meta.TargetRawSHA256)
+	if code != 0 {
+		t.Fatalf("delta-rebuild: exit %d\n%s", code, out)
+	}
+	if !strings.Contains(out, "Rebuilt as revision seq 4") {
+		t.Errorf("delta-rebuild output missing 'Rebuilt as revision seq 4': %q", out)
+	}
+
+	// The sealed revision is on disk with a fresh chunk map and an
+	// artifact that decompresses to the target image.
+	revs, err := st.ListRevisions(context.Background(), testMAC)
+	if err != nil {
+		t.Fatalf("ListRevisions: %v", err)
+	}
+	if len(revs) != 4 {
+		t.Fatalf("revision count = %d, want 4 (two seeds + two rebuilds)", len(revs))
+	}
+	revDir, err := img.RevisionDir(testLabID, testMAC, 4)
+	if err != nil {
+		t.Fatalf("RevisionDir: %v", err)
+	}
+	manifest, err := imaging.ReadManifest(revDir)
+	if err != nil {
+		t.Fatalf("ReadManifest: %v", err)
+	}
+	if manifest.ChunkSize != delta.ChunkSize || len(manifest.Chunks) != 2 || manifest.RawSize != int64(len(target)) {
+		t.Errorf("manifest chunk map = size %d, %d chunks, raw %d; want %d, 2, %d",
+			manifest.ChunkSize, len(manifest.Chunks), manifest.RawSize, delta.ChunkSize, len(target))
+	}
+	f, err := os.Open(filepath.Join(revDir, manifest.Files[0].Name))
+	if err != nil {
+		t.Fatalf("open artifact: %v", err)
+	}
+	defer f.Close()
+	zr, err := zstd.NewReader(f)
+	if err != nil {
+		t.Fatalf("zstd reader: %v", err)
+	}
+	defer zr.Close()
+	got, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("decompress artifact: %v", err)
+	}
+	if sha256Hex(got) != sha256Hex(target) {
+		t.Fatal("rebuilt artifact does not decompress to the target image")
+	}
+}
+
+func TestDeltaRebuildWrongExpectedSHA(t *testing.T) {
+	requireZstdCLI(t)
+	st, img, url := newInjectServer(t, testAdminToken)
+	seedLabAndNode(t, st)
+	base, target := deltaCLIImages(t)
+	seedChunkedRevision(t, st, img, base, "cli-delta-wrong-base")
+	seedChunkedRevision(t, st, img, target, "cli-delta-wrong-target")
+
+	patchPath := filepath.Join(t.TempDir(), "delta.patch")
+	out, _, code := runCLI(t, url, testAdminToken, "delta-patch",
+		"--lab", testLabID, "--mac", testMAC, "--base", "1", "--target", "2", "--out", patchPath)
+	if code != 0 {
+		t.Fatalf("delta-patch: exit %d\n%s", code, out)
+	}
+
+	// A wrong expected digest must fail closed: no revision row.
+	_, errOut, code := runCLI(t, url, testAdminToken, "delta-rebuild",
+		"--lab", testLabID, "--mac", testMAC, "--base", "1",
+		"--patch", patchPath, "--expected-sha", sha256Hex([]byte("not the target")))
+	if code == 0 {
+		t.Fatal("delta-rebuild with wrong --expected-sha: exit 0, want non-zero")
+	}
+	if !strings.Contains(errOut, "expected_sha256") {
+		t.Errorf("stderr missing digest-mismatch error: %q", errOut)
+	}
+	revs, err := st.ListRevisions(context.Background(), testMAC)
+	if err != nil {
+		t.Fatalf("ListRevisions: %v", err)
+	}
+	if len(revs) != 2 {
+		t.Errorf("revision count = %d, want 2 (failed rebuild must leave no row)", len(revs))
+	}
+}
+
+func TestDeltaPatchIdenticalRejected(t *testing.T) {
+	// No zstd CLI needed: the server short-circuits identical revisions
+	// before any patching.
+	st, img, url := newInjectServer(t, testAdminToken)
+	seedLabAndNode(t, st)
+	raw := []byte("same-same-same-whole-disk")
+	seedChunkedRevision(t, st, img, raw, "cli-delta-id-a")
+	seedChunkedRevision(t, st, img, raw, "cli-delta-id-b")
+
+	_, errOut, code := runCLI(t, url, testAdminToken, "delta-patch",
+		"--lab", testLabID, "--mac", testMAC, "--base", "1", "--target", "2",
+		"--out", filepath.Join(t.TempDir(), "delta.patch"))
+	if code == 0 {
+		t.Fatal("delta-patch on identical revisions: exit 0, want non-zero")
+	}
+	if !strings.Contains(errOut, "byte-identical") {
+		t.Errorf("stderr missing identical-revisions error: %q", errOut)
+	}
+}
+
+func TestDeltaPatchMissingFlags(t *testing.T) {
+	_, _, url := newInjectServer(t, testAdminToken)
+	_, errOut, code := runCLI(t, url, testAdminToken,
+		"delta-patch", "--lab", testLabID, "--mac", testMAC, "--base", "1", "--target", "2")
+	if code == 0 {
+		t.Fatal("delta-patch without --out: exit 0, want non-zero")
+	}
+	if !strings.Contains(errOut, "usage") {
+		t.Errorf("stderr missing usage: %q", errOut)
 	}
 }

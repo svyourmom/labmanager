@@ -159,7 +159,7 @@
         "Reconstruct updated disk images server-side or client-side without transferring unchanged chunks.",
         "Benchmark test modifies 5% of a 100 MiB block image, confirms delta transfer size reduction, and verifies byte-for-byte SHA-256 equivalence."
       ],
-      "passes": false
+      "passes": true
     },
     {
       "id": "US-011",

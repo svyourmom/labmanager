@@ -508,3 +508,71 @@ verification output, and any environment deviations.
 - Notes: production inject needs labmanagerd to run as root (mount(8)) with
   util-linux (losetup/blkid/mount) present — LoopMounter fails closed with a
   clear error otherwise. Worker/worker gates untouched by this story.
+
+## 2026-12-11 — US-010: Fixed-Chunk Block Manifests & Delta Sync (merged, local run)
+- AC1 (capture-time chunk indexing): new internal/delta package — pure
+  mechanism, stdlib only, NO internal imports (avoids import cycles):
+  ChunkSize = 4 MiB, streaming Accumulator (Write/Result), Chunk
+  {Offset,Size,SHA256}, .chunks.json sidecar (atomic write/read/Validate).
+  imaging.StreamHandler tee-decompresses .zst artifacts through the
+  accumulator; the sidecar is written after checksum verification, before
+  RecordStream; Promote validates the sidecar and embeds chunk_size /
+  raw_size / chunks into manifest.json (omitempty — pre-US-010 manifests
+  unchanged). Zero-raw artifacts are rejected at capture time (400), so an
+  empty chunk map can never ship.
+- AC2 (chunk-map compare + zstd --patch-from payload): delta.Compare diffs
+  chunk maps positionally (digest + size); Identical short-circuits to
+  ErrNoPatchNeeded (zstd refuses ref==dst). DeltaService.Generate
+  (POST /api/v1/admin/delta/generate, JSON {lab_id,mac,base,target})
+  digest-verifies + decompresses both revisions into staging, verifies raw
+  sizes against the manifests' chunk indexing, runs the zstd CLI
+  --patch-from, and streams the patch as the response body
+  (Content-Type: application/zstd) with X-Patch-Sha256 / X-Patch-Size /
+  X-Base-Raw-Sha256 / X-Target-Raw-Sha256 / X-Target-Raw-Size /
+  X-Changed-Chunks / X-Changed-Bytes / X-Total-Chunks / X-Base-Seq /
+  X-Target-Seq headers.
+- AC3 (reconstruct without transferring unchanged chunks): DeltaService.
+  Rebuild (POST /api/v1/admin/delta/rebuild, multipart) applies the payload
+  to the base revision server-side; the reconstructed raw image is verified
+  against the client-supplied expected_sha256 BEFORE CreateRevision — a
+  wrong base or corrupt patch fails closed with no revision row. The new
+  revision is recompressed (klauspost) tee'd through a fresh accumulator +
+  sidecar, so it is delta-eligible again. Legacy bases (no chunk map) are
+  rebuildable: Rebuild requires exactly one *.zst artifact but no chunk map.
+  CLI verbs: delta-patch (streams to --out, verifies against
+  X-Patch-Sha256, prints the ready-to-run rebuild command with
+  --expected-sha) and delta-rebuild (multipart upload, prints the 201
+  result); both lift the generic 30s client timeout (whole-disk work).
+- zstd CLI is a hard dependency (klauspost/compress has no --patch-from;
+  a pure-Go fallback would change the payload format): binary resolution
+  via LABMANAGER_ZSTD, fail-closed on LookPath failure. The patch format
+  is zstd's own. No worker changes needed (the worker manifest parser is
+  chunk-object safe).
+- A single mutex serializes Generate + Rebuild: store.CreateRevision
+  computes seq = max+1, which is only sequential under serialization.
+- AC4 benchmark (internal/delta TestBenchmarkDeltaAC4): deterministic
+  random 100 MiB image, ~5% modified (5 MiB in 4 KiB blocks, seeded PCG)
+  -> patch 5,242,828 bytes (5.00% of full) -> zstd apply -> byte-identical
+  SHA-256. Guarded by a zstd CLI LookPath skip; CI ubuntu-latest has zstd
+  preinstalled, so the benchmark runs there too.
+- Tests: internal/delta (chunk boundaries across write sizes, sidecar
+  roundtrip + 9 corruption cases, Compare identical/changed/trailing/
+  size-mismatch/invalid maps, zstd roundtrip + identical refusal +
+  missing-binary fail-closed, AC4 benchmark); internal/server delta_test.go
+  (401, 503 without imaging store, generate happy path with the full header
+  contract + patch applied back to the target, legacy base -> 400 "predates
+  chunk indexing", identical -> 400, unknown seq -> 404, missing fields ->
+  400, rebuild 201 with fresh chunk map + artifact decompressing to the
+  target, wrong expected_sha256 -> 400 with no revision row, missing fields
+  -> 400); cmd/labmanagerctl integration (delta-patch --json + human
+  output, delta-rebuild --json seq 3 + human seq 4 with on-disk artifact
+  verification, wrong --expected-sha fail-closed, identical rejection,
+  missing flags).
+- Gates: make check (fmt+vet+test-race+shellcheck) green; gofmt -l clean;
+  jq empty PRD.json OK. No new dependencies (internal/delta is stdlib
+  only). PRD 10/12; README status board updated.
+- Notes: pre-US-010 revisions are not delta-eligible for Generate (fail-
+  closed 400) — recapture or inject to produce a chunk map; inject always
+  yields a delta-eligible revision (chunks are recomputed from raw). Delta
+  staging tokens are delta-<16hex>; the generate handler purges staging
+  after streaming, failures purge on every error path.

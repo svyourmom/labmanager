@@ -13,6 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/svyourmom/labmanager/internal/delta"
 )
 
 // StreamHandler handles POST /api/v1/images/stream.
@@ -29,10 +32,14 @@ import (
 //
 // The body is copied to the token's staging directory while a SHA-256
 // digest and byte count are accumulated streaming-style (fixed-size
-// buffers, no whole-file buffering). On success the computed digest and
-// size are recorded in the token's file index and echoed in a JSON
-// response. On any failure — checksum mismatch, premature disconnect,
-// index error — the token's entire staging directory is purged and the
+// buffers, no whole-file buffering). Zstandard artifacts (*.zst — the
+// whole-disk model's disk.img.zst) are additionally tee-decompressed while
+// they stream in: the decompressed bytes feed a 4 MiB chunk accumulator
+// (US-010) whose index is written to a staging sidecar and embedded in the
+// manifest at promotion. On success the computed digest and size are
+// recorded in the token's file index and echoed in a JSON response. On any
+// failure — checksum mismatch, premature disconnect, index error, corrupt
+// zstd stream — the token's entire staging directory is purged and the
 // worker must re-stream every artifact (fail-closed).
 //
 // Auth: the token must belong to a lease that is already CONSUMED (i.e.
@@ -102,7 +109,38 @@ func (h *StreamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hw := &countingHash{w: f, h: sha256.New()}
-	_, copyErr := io.Copy(hw, r.Body)
+
+	// US-010 chunk indexing: zstandard artifacts are tee-decompressed
+	// while they stream in — the compressed bytes land in the staging file
+	// (hashed and size-counted exactly as before) while the decompressed
+	// bytes feed the 4 MiB chunk accumulator. Any decompression failure
+	// fails the stream closed: the token's staging is purged and the
+	// worker must re-stream. The accumulator's index rides to Promote via
+	// a hidden sidecar written after checksum validation.
+	var acc *delta.Accumulator
+	copyErr := error(nil)
+	if isZstdArtifact(artifact) {
+		acc = delta.NewAccumulator()
+		zr, zerr := zstd.NewReader(io.TeeReader(r.Body, hw))
+		if zerr != nil {
+			copyErr = fmt.Errorf("zstd decoder: %w", zerr)
+		} else {
+			_, copyErr = io.Copy(acc, zr)
+			zr.Close()
+		}
+		if copyErr != nil {
+			if perr := h.Store.PurgeStaging(token); perr != nil {
+				log.Printf("imaging: purge staging after failed zstd decode: %v", perr)
+			}
+			_ = f.Sync()
+			_ = f.Close()
+			log.Printf("imaging: artifact %q failed zstd decode: %v", artifact, copyErr)
+			writeJSONError(w, "artifact is not valid zstandard data", http.StatusBadRequest)
+			return
+		}
+	} else {
+		_, copyErr = io.Copy(hw, r.Body)
+	}
 
 	syncErr := f.Sync()
 	closeErr := f.Close()
@@ -145,6 +183,25 @@ func (h *StreamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			artifact, gotSum, hw.n, wantSum, wantSize)
 		writeJSONError(w, "checksum mismatch", http.StatusBadRequest)
 		return
+	}
+
+	// Chunk index (US-010): the decompressed stream has been hashed into
+	// fixed 4 MiB chunks; persist the map as a hidden sidecar for Promote
+	// to embed in the manifest. A frame that decompresses to nothing is
+	// never a legitimate disk image — fail closed.
+	if acc != nil {
+		rawSize, chunks := acc.Result()
+		if rawSize == 0 {
+			_ = h.Store.PurgeStaging(token)
+			writeJSONError(w, "artifact decompresses to zero bytes", http.StatusBadRequest)
+			return
+		}
+		if err := delta.WriteSidecar(filepath.Dir(src), rawSize, chunks); err != nil {
+			_ = h.Store.PurgeStaging(token)
+			log.Printf("imaging: write chunk sidecar for %q: %v", artifact, err)
+			writeJSONError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	if err := h.Store.RecordStream(token, FileInfo{Name: artifact, SHA256: gotSum, Size: hw.n}); err != nil {
@@ -275,6 +332,14 @@ func (h *ArtifactHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", ct)
 	}
 	http.ServeContent(w, r, file, st.ModTime(), f)
+}
+
+// isZstdArtifact reports whether an artifact name marks a zstandard
+// compressed blob (the whole-disk model's disk.img.zst). Chunk indexing
+// (US-010) keys off the extension: the imaging package must not import
+// internal/inject for the artifact-name constant.
+func isZstdArtifact(name string) bool {
+	return strings.HasSuffix(strings.ToLower(name), ".zst")
 }
 
 // contentTypeFor maps artifact file names to content types.

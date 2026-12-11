@@ -35,6 +35,8 @@ type nodeStore interface {
 	CreateLease(ctx context.Context, nodeMAC, labID, mode, revisionID string, expiresAt time.Time) (*store.Lease, error)
 	SetLeaseState(ctx context.Context, token, state string) error
 	ListRevisions(ctx context.Context, rawMAC string) ([]*store.Revision, error)
+	// Differential sync (US-010).
+	CreateRevision(ctx context.Context, labID, nodeMAC, sha256Manifest string) (*store.Revision, error)
 	// Lab switching (US-007).
 	SwitchLab(ctx context.Context, labID string, now, expiresAt time.Time) (*store.SwitchResult, error)
 }
@@ -49,6 +51,7 @@ type Server struct {
 	adminToken   string          // bearer token for /api/v1/admin; empty disables the admin API (fail-closed)
 	wakeSender   wol.Sender      // WoL broadcaster for lab switching (US-007); nil refuses wake requests
 	injector     *inject.Service // offline image patching (US-009); nil refuses inject requests
+	deltaSvc     *DeltaService   // differential sync (US-010); nil refuses delta requests
 }
 
 // New creates a new Server backed by the given store. serverURL is the base
@@ -69,6 +72,11 @@ func New(st nodeStore, img *imaging.Store, addr, serverURL string) *Server {
 		store:        st,
 		imagingStore: img,
 		serverURL:    serverURL,
+	}
+	// Differential sync (US-010) is auto-wired whenever an imaging store is
+	// configured: it needs the revision artifacts, nothing else.
+	if img != nil {
+		srv.deltaSvc = NewDeltaService(img, st)
 	}
 	srv.registerRoutes()
 	srv.srv.Handler = srv
@@ -94,6 +102,10 @@ func (s *Server) registerRoutes() {
 	// Offline image patching (US-009). The route is always registered;
 	// requireAdmin and the nil-injector check fail closed.
 	s.httpr.HandleFunc("POST /api/v1/admin/inject", s.adminInject)
+	// Differential sync (US-010). Routes are always registered; requireAdmin
+	// and the nil-service check fail closed.
+	s.httpr.HandleFunc("POST /api/v1/admin/delta/generate", s.adminDeltaGenerate)
+	s.httpr.HandleFunc("POST /api/v1/admin/delta/rebuild", s.adminDeltaRebuild)
 	// Imaging endpoints (served when an imaging store is configured).
 	if s.imagingStore != nil {
 		streamH := &imaging.StreamHandler{

@@ -41,6 +41,7 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/svyourmom/labmanager/internal/delta"
 	"github.com/svyourmom/labmanager/internal/imaging"
 	"github.com/svyourmom/labmanager/internal/store"
 )
@@ -220,8 +221,12 @@ func (svc *Service) Inject(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	// Recompress the patched image over the cloned artifact slot and hash
-	// the exact bytes that will be promoted.
-	artifactSHA, artifactSize, err := compressFile(stagingImg, stagingZst)
+	// the exact bytes that will be promoted. The raw bytes are tee-decoded
+	// into the 4 MiB chunk accumulator in the same pass (US-010), so every
+	// injected revision carries a chunk map even when its source revision
+	// predates chunk indexing.
+	acc := delta.NewAccumulator()
+	artifactSHA, artifactSize, err := compressFile(stagingImg, stagingZst, acc)
 	if err != nil {
 		purge()
 		return nil, fmt.Errorf("inject: recompress: %w", err)
@@ -229,6 +234,11 @@ func (svc *Service) Inject(ctx context.Context, req Request) (*Result, error) {
 	// The raw image is no longer needed; Promote would remove it with the
 	// staging directory anyway, but dropping it early halves peak usage.
 	_ = os.Remove(stagingImg)
+	rawSize, chunks := acc.Result()
+	if err := delta.WriteSidecar(stagingDir, rawSize, chunks); err != nil {
+		purge()
+		return nil, fmt.Errorf("inject: write chunk index: %w", err)
+	}
 
 	// Seal the new revision. From here on the revision row exists; a later
 	// failure leaves it non-deployable (empty sha256_manifest), never
@@ -385,9 +395,10 @@ func decompressFile(src, dst string) error {
 	return out.Close()
 }
 
-// compressFile streams src (a plain file) into dst (zstandard), returning
-// the SHA-256 digest and size of the exact compressed bytes written.
-func compressFile(src, dst string) (string, int64, error) {
+// compressFile streams src (a plain file) into dst (zstandard) while
+// tee-ing the raw bytes into acc (US-010 chunk indexing), returning the
+// SHA-256 digest and size of the exact compressed bytes written.
+func compressFile(src, dst string, acc *delta.Accumulator) (string, int64, error) {
 	in, err := os.Open(src)
 	if err != nil {
 		return "", 0, err
@@ -404,7 +415,7 @@ func compressFile(src, dst string) (string, int64, error) {
 		out.Close()
 		return "", 0, err
 	}
-	if _, err := io.Copy(zw, in); err != nil {
+	if _, err := io.Copy(zw, io.TeeReader(in, acc)); err != nil {
 		zw.Close()
 		out.Close()
 		return "", 0, err

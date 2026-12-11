@@ -7,6 +7,8 @@
 //
 //	<root>/staging/<token>/            in-flight CAPTURE blobs (one dir per lease token)
 //	<root>/staging/<token>/.files.json per-task file index (name, sha256, size)
+//	<root>/staging/<token>/.chunks.json per-task 4 MiB chunk index (US-010,
+//	                                  written while a .zst artifact streams in)
 //	<root>/labs/<lab_id>/<mac_clean>/rev_<seq>/
 //	                                  promoted, immutable revision directories
 //
@@ -29,6 +31,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/svyourmom/labmanager/internal/delta"
 )
 
 const (
@@ -53,6 +57,18 @@ type Manifest struct {
 	NodeMAC    string     `json:"node_mac"`
 	Seq        int        `json:"seq"`
 	Files      []FileInfo `json:"files"`
+
+	// Chunk indexing (US-010): fixed 4 MiB SHA-256 hashes of the
+	// decompressed whole-disk image, enabling differential sync without
+	// re-transferring unchanged chunks. Present only for revisions whose
+	// capture (or rebuild) streamed a zstandard artifact through the
+	// chunk accumulator; legacy manifests omit all three fields and delta
+	// operations on them fail closed. The fields are omitempty so the
+	// worker's manifest parser (which skips objects without a "name" key)
+	// is unaffected.
+	ChunkSize int           `json:"chunk_size,omitempty"`
+	RawSize   int64         `json:"raw_size,omitempty"`
+	Chunks    []delta.Chunk `json:"chunks,omitempty"`
 }
 
 // FileInfo holds the name, digest and size of a single artifact blob.
@@ -314,7 +330,10 @@ func (s *Store) StagingPath(token, name string) (string, error) {
 // index is renamed from the staging directory into
 // <root>/labs/<lab>/<mac_clean>/rev_<seq>/, then manifest.json (listing
 // the server-computed SHA-256 digest and size of each file) is written and
-// renamed into place last, and the staging directory is removed.
+// renamed into place last, and the staging directory is removed. When the
+// staging directory carries a chunk sidecar (US-010, written by the stream
+// handler for .zst artifacts), its validated chunk map is embedded in the
+// manifest before the manifest digest is computed.
 //
 // Promotion is atomic per file (same-filesystem rename). On any failure the
 // staging directory is preserved for forensics and a partially populated
@@ -343,7 +362,23 @@ func (s *Store) Promote(token, revisionID, labID, nodeMAC string, seq int) (*Pro
 		return nil, fmt.Errorf("imaging: no staged files for token")
 	}
 
+	// US-010: if the stream handler recorded a chunk index for this token
+	// (it does for every .zst artifact), load and validate it now — before
+	// any mutation — and embed it in the manifest. A corrupt sidecar fails
+	// the promotion closed rather than sealing a revision whose chunk map
+	// cannot be trusted. The sidecar is hidden, so it is never renamed into
+	// the revision directory; staging removal consumes it.
 	staging := s.stagingDir(token)
+	sidecar, err := delta.ReadSidecar(staging)
+	if err != nil {
+		return nil, fmt.Errorf("imaging: %w", err)
+	}
+	if sidecar != nil {
+		if err := sidecar.Validate(); err != nil {
+			return nil, fmt.Errorf("imaging: %w", err)
+		}
+	}
+
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return nil, fmt.Errorf("imaging: create revision dir: %w", err)
 	}
@@ -368,6 +403,11 @@ func (s *Store) Promote(token, revisionID, labID, nodeMAC string, seq int) (*Pro
 		NodeMAC:    nodeMAC,
 		Seq:        seq,
 		Files:      files,
+	}
+	if sidecar != nil {
+		manifest.ChunkSize = sidecar.ChunkSize
+		manifest.RawSize = sidecar.RawSize
+		manifest.Chunks = sidecar.Chunks
 	}
 	manifestData, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {

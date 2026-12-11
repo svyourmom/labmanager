@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+	"github.com/svyourmom/labmanager/internal/delta"
 	"github.com/svyourmom/labmanager/internal/imaging"
 	"github.com/svyourmom/labmanager/internal/store"
 )
@@ -87,17 +90,38 @@ func streamArtifact(t *testing.T, srv *Server, token, name string, data []byte) 
 	return rec
 }
 
+// zstdBytes compresses data with zstandard (the worker's capture format).
+func zstdBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf)
+	if err != nil {
+		t.Fatalf("zstd writer: %v", err)
+	}
+	if _, err := zw.Write(data); err != nil {
+		t.Fatalf("zstd write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zstd close: %v", err)
+	}
+	return buf.Bytes()
+}
+
 func TestCaptureFlowIntegration(t *testing.T) {
 	// The full CAPTURE lifecycle over the real HTTP surface:
 	// verify → stream the whole-disk artifact → complete. Afterward the
 	// revision must exist on disk with its manifest, the revision row must
 	// carry the manifest digest, the node must be IDLE, and the manifest
 	// must never contain the lease token (it is served unauthenticated).
+	// The .zst artifact is real zstandard data: the stream handler
+	// tee-decodes it into the 4 MiB chunk accumulator (US-010), so the
+	// promoted manifest must carry the chunk map of the raw image.
 	s, img, srv, lease := imgFixture(t, store.ModeCapture)
 
 	verifyToken(t, srv, lease.Token)
 
-	diskImg := []byte("whole-disk-image-data")
+	diskRaw := []byte("whole-disk-image-data")
+	diskImg := zstdBytes(t, diskRaw)
 	rec := streamArtifact(t, srv, lease.Token, "disk.img.zst", diskImg)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("stream disk.img.zst status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
@@ -150,6 +174,18 @@ func TestCaptureFlowIntegration(t *testing.T) {
 	}
 	if len(m.Files) != 1 {
 		t.Errorf("manifest files = %d, want 1", len(m.Files))
+	}
+	// US-010: the streamed .zst artifact was chunk-indexed while it
+	// streamed in; the manifest must carry that map, covering the raw
+	// image exactly.
+	if m.ChunkSize != delta.ChunkSize || m.RawSize != int64(len(diskRaw)) || len(m.Chunks) != 1 {
+		t.Errorf("manifest chunk indexing = (%d, %d, %d chunks), want (%d, %d, 1)",
+			m.ChunkSize, m.RawSize, len(m.Chunks), delta.ChunkSize, len(diskRaw))
+	} else {
+		rawSum := sha256.Sum256(diskRaw)
+		if m.Chunks[0].SHA256 != hex.EncodeToString(rawSum[:]) || m.Chunks[0].Size != int64(len(diskRaw)) {
+			t.Errorf("manifest chunk[0] = %+v, want digest of the raw image", m.Chunks[0])
+		}
 	}
 	rawManifest, err := os.ReadFile(filepath.Join(revDir, imaging.ManifestFile))
 	if err != nil {
