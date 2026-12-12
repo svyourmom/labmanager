@@ -1,0 +1,28 @@
+# docker-compose.yml — labmanagerd with split-volume layout
+#
+# Volumes:
+#   - db      → /var/lib/labmanager/db   (local SQLite WAL)
+#   - images  → /var/lib/labmanager/images (NFS / SMB mount)
+# Network:
+#   - host mode so PXE clients can reach UDP/69 (TFTP)
+#
+# Usage:
+#   docker compose up -d
+
+services:
+  labmanagerd:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    network_mode: host
+    volumes:
+      - db:/var/lib/labmanager/db
+      - images:/var/lib/labmanager/images
+    environment:
+      - LABMANAGER_ADMIN_TOKEN=
+      - LABMANAGER_SERVER_URL=
+    restart: unless-stopped
+
+volumes:
+  db:
+  images:

@@ -172,7 +172,7 @@
         "TFTP test harness validates bootloader delivery over UDP/69.",
         "docker build -t labmanagerd:test . is a milestone gate: it runs on a host with a container runtime; record the deviation in progress.txt when unavailable."
       ],
-      "passes": false
+      "passes": true
     },
     {
       "id": "US-012",

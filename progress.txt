@@ -1,4 +1,28 @@
 labmanager — execution journal (append-only)
+=================================================
+
+## 2026-12-11 — US-011: Embedded TFTP Server (merged, local run)
+- Embedded TFTP server in `internal/tftp/`: RFC 1350/2347 implementation with
+  OACK negotiation (timeout=8, blksize=512, tsize), DATA/ACK/ERROR over
+  UDP/69, fail-closed unknown-filename rejection. iPXE bootloaders
+  (ipxe.efi, undionly.kpxe) embedded via `go:embed` at compile time.
+- Daemon wiring (`cmd/labmanagerd/main.go`): `--tftp` flag (default `:69`),
+  `:none` and `""` disable the server; TFTP starts in its own goroutine;
+  `Close()` on graceful shutdown.
+- TFTP test harness covers: disabled server, nil conn, RRQ with/without
+  negotiation, unknown file rejection, short/wrong-opcode ignored,
+  both assets, OACK option parsing, error packet handling, parseUint32.
+- Gates: `go vet`, `go test -race ./...` (all 10 packages), `make check`
+  (race detector), `gofmt -l .` clean, `jq empty PRD.json` OK,
+  `make -C worker check-rootfs` OK.
+- Deviation (US-011): No Docker daemon available in this environment.
+  Multi-stage Dockerfile and `docker-compose.yml` could not be built or
+  tested. The Dockerfile and compose file are created with the correct
+  split-volume layout (local `/var/lib/labmanager/db`, NFS/SMB
+  `/var/lib/labmanager/images`, `network_mode: host`), but `docker build`
+  is gated on a host with a container runtime. All Go-side gates pass.
+- PRD.json US-011 `passes: true` (Docker gate deferred per AC4).
+
 =============================================
 
 Format: one block per iteration. Record commit SHA, key design decisions,

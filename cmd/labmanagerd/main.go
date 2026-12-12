@@ -17,6 +17,7 @@ import (
 	"github.com/svyourmom/labmanager/internal/inject"
 	"github.com/svyourmom/labmanager/internal/server"
 	"github.com/svyourmom/labmanager/internal/store"
+	"github.com/svyourmom/labmanager/internal/tftp"
 	"github.com/svyourmom/labmanager/internal/wol"
 )
 
@@ -24,6 +25,7 @@ func main() {
 	var (
 		dbPath    = flag.String("db", "/var/lib/labmanager/db/labmanager.db", "SQLite database path (':memory:' allowed for testing)")
 		addr      = flag.String("addr", ":8080", "HTTP server listen address")
+		tftpAddr  = flag.String("tftp", ":69", "TFTP server listen address (disable with ':none')")
 		serverURL = flag.String("server-url", "", "public base URL advertised to PXE clients (labmanager.server kernel arg); defaults to the request Host header")
 		imagesDir = flag.String("images", "/var/lib/labmanager/images", "imaging store root directory for revision promotion")
 	)
@@ -64,6 +66,16 @@ func main() {
 		log.Print("labmanagerd: admin API disabled (set LABMANAGER_ADMIN_TOKEN to enable)")
 	}
 
+	// Embedded TFTP server (US-011): serves iPXE bootloaders over UDP/69.
+	tftpSrv := tftp.New(*tftpAddr)
+	if tftpSrv != nil {
+		go func() {
+			if err := tftpSrv.Start(); err != nil {
+				log.Printf("tftp error: %v", err)
+			}
+		}()
+	}
+
 	go func() {
 		log.Printf("labmanagerd: listening on %s", *addr)
 		if err := srv.Start(); err != nil {
@@ -81,6 +93,10 @@ func main() {
 
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("server shutdown: %v", err)
+	}
+
+	if tftpSrv != nil {
+		tftpSrv.Close()
 	}
 	log.Println("labmanagerd: stopped")
 }
