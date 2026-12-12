@@ -12,7 +12,7 @@
 services:
   labmanagerd:
     build:
-      context: ..
+      context: .
       dockerfile: Dockerfile
     network_mode: host
     volumes:

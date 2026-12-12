@@ -1,20 +1,45 @@
-// Package tftp implements a fail-closed TFTP server (RFC 1350/2347) that
-// serves iPXE bootloaders from go:embed assets over UDP port 69.
+// Package tftp implements a fail-closed TFTP server (RFC 1350 with the
+// RFC 2347 option extensions) that serves the iPXE bootloaders embedded
+// at compile time.
 //
-// Only the asset names "ipxe.efi" and "undionly.kpxe" are served; all other
-// filenames are rejected with an ERROR packet (RFC 7631 errcode 0). Path
-// traversal is guarded against — filenames containing "/" or "\" are rejected
-// before any asset lookup occurs.
+// Fail-closed design:
 //
-// Option negotiation (RFC 2347): the server always sends an OACK in response
-// to the RRQ, acknowledging timeout=8, blksize=512, and tsize=<filesize>.
-// After the client ACKs the options (block 0), data transfer begins at block 1
-// using the negotiated blksize. If the client does not acknowledge the OACK,
-// the server falls back to sending raw DATA block 1 (standard TFTP behaviour).
+//   - Only the asset names "ipxe.efi" and "undionly.kpxe" are served, and
+//     only from the go:embed filesystem — no disk path is consulted
+//     anywhere in the lookup. Filenames containing "/" or "\" are
+//     rejected before the lookup; anything else not on the allowlist gets
+//     ERROR 0 (file not found).
+//   - Only octet-mode RRQs are served; the bootloaders are binary, so
+//     netascii (and any other mode) is rejected.
 //
-// Disabled mode: New(":none"), New(""), and the nil-Pointer receiver all
-// return nil so the daemon can conditionally skip TFTP without special-case
-// logic in main().
+// Protocol design (decisions recorded in progress.txt):
+//
+//   - Two-port model per RFC 1350: every transfer gets its own ephemeral
+//     UDP socket (TID). The listen socket only ever sees RRQs and error
+//     replies for rejected requests.
+//   - One goroutine per transfer, so a client that stalls or vanishes
+//     cannot wedge the boot server for anyone else.
+//   - OACK (RFC 2347) is sent only when the client requested at least one
+//     option the server can honor, and it acknowledges exactly the
+//     options it honors: blksize within [8, 65464], tsize with the true
+//     file size, timeout clamped to [1, 60] seconds. A plain RRQ —
+//     including the standard "filename\0octet\0" form — never sees an
+//     OACK, and an RRQ whose options are all unhonorable proceeds
+//     option-less rather than failing.
+//   - Every OACK/DATA payload boundary is null-terminated per the RFCs;
+//     DATA blocks are sliced per block; a short (or zero-length) final
+//     DATA block always terminates the transfer, even when the file size
+//     is an exact multiple of blksize (RFC 1350: transfer ends with a
+//     DATA packet carrying fewer than blksize bytes).
+//   - Every ACK is validated for opcode, block number, and source
+//     address; outstanding packets are retransmitted up to retxMax times
+//     and the transfer is then abandoned. All reads carry deadlines.
+//   - Close() closes the listen socket and every live transfer socket,
+//     so graceful shutdown never hangs on a stalled client.
+//
+// Disabled mode: New(":none"), New(""), and NewWithConn(nil) return nil,
+// and all methods are nil-receiver safe, so the daemon can skip TFTP
+// without special-case logic.
 package tftp
 
 import (
@@ -22,59 +47,95 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
+	"math"
 	"net"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 //go:embed assets/ipxe.efi assets/undionly.kpxe
 var assetFS embed.FS
 
-// knownAssets maps allowed filenames to their embed.FS paths.
+// knownAssets is the fail-closed allowlist of servable names.
 var knownAssets = map[string]string{
 	"ipxe.efi":      "assets/ipxe.efi",
 	"undionly.kpxe": "assets/undionly.kpxe",
 }
 
-// Server is a TFTP server listening on a UDP port.
+// TFTP opcodes (RFC 1350) and the option ACK (RFC 2347).
+const (
+	opRRQ   = 1
+	opDATA  = 3
+	opACK   = 4
+	opERROR = 5
+	opOACK  = 6
+)
+
+const (
+	defaultBlksize = 512
+	minBlksize     = 8     // RFC 2347
+	maxBlksize     = 65464 // RFC 2347
+	defaultTimeout = 5 * time.Second
+	minTimeoutSecs = 1
+	maxTimeoutSecs = 60
+	defaultRetxMax = 4 // retransmits before a transfer is abandoned
+	maxPacket      = 65535
+)
+
+// Server is a TFTP server. The nil receiver is valid: every method is a
+// no-op, letting the daemon treat "TFTP disabled" as just another Server.
 type Server struct {
-	conn    *net.UDPConn
-	port    string
-	timeout time.Duration // negotiated timeout in ms (default 8000)
-	blksize int           // negotiated blksize (default 512)
+	conn *net.UDPConn // listen socket (UDP/69 in production)
+	port string       // listen address, used when conn == nil
+
+	timeout time.Duration // per-packet retransmit timeout
+	retxMax int           // retransmits before abandoning a transfer
+
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+	xfers  map[*net.UDPConn]struct{} // live transfer sockets, closed on shutdown
 }
 
-// New creates a TFTP server bound to the given address.
-//
-// Passing ":none", "", or a nil receiver disables the server and returns nil.
-// The empty-string path is convenient when the daemon starts TFTP
-// conditionally (e.g. only when the bootloader asset files are present).
+// New creates a TFTP server bound to addr (e.g. ":69"). Passing ":none"
+// or "" disables the server and returns nil. Binding :69 in production
+// requires root or NET_BIND_SERVICE (see Dockerfile).
 func New(addr string) *Server {
 	if addr == ":none" || addr == "" {
 		return nil
 	}
-	return &Server{port: addr}
+	return &Server{
+		port:    addr,
+		timeout: defaultTimeout,
+		retxMax: defaultRetxMax,
+		xfers:   make(map[*net.UDPConn]struct{}),
+	}
 }
 
-// NewWithConn creates a TFTP server that uses the provided UDP connection
-// instead of creating one internally. This is useful for testing.
+// NewWithConn creates a TFTP server on an existing UDP connection. This
+// is the test seam: callers listen on an ephemeral port and inject the
+// socket, because binding :69 needs privileges tests must not require.
 func NewWithConn(conn *net.UDPConn) *Server {
 	if conn == nil {
 		return nil
 	}
-	return &Server{conn: conn}
+	return &Server{
+		conn:    conn,
+		timeout: defaultTimeout,
+		retxMax: defaultRetxMax,
+		xfers:   make(map[*net.UDPConn]struct{}),
+	}
 }
 
-// Start begins serving TFTP requests. It blocks until the connection is
-// closed or an unrecoverable error occurs.
+// Start binds the listen socket (unless one was injected) and serves RRQs
+// until Close or a fatal read error. Each RRQ is dispatched to its own
+// transfer goroutine, so the listen loop never blocks on a slow client.
 func (s *Server) Start() error {
 	if s == nil {
 		return nil
 	}
-	if s.conn == nil && s.port == ":none" {
-		return nil
-	}
-
 	if s.conn == nil {
 		addr, err := net.ResolveUDPAddr("udp4", s.port)
 		if err != nil {
@@ -86,248 +147,321 @@ func (s *Server) Start() error {
 		}
 		s.conn = conn
 	}
-
 	log.Printf("tftp: listening on %s", s.conn.LocalAddr())
 
-	// Main receive loop.  For RRQ with option negotiation the handler
-	// calls ReadFromUDP itself; therefore the main loop must not consume
-	// datagrams while a negotiation is in progress.  We achieve this by
-	// handling each RRQ synchronously (in the main goroutine) so the
-	// negotiation's ReadFromUDP calls happen on the same goroutine stack.
+	buf := make([]byte, maxPacket)
 	for {
-		buf := make([]byte, 65535)
 		n, raddr, err := s.conn.ReadFromUDP(buf)
 		if err != nil {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
+				return nil // graceful shutdown
+			}
 			return fmt.Errorf("tftp: read: %w", err)
 		}
-		s.handleRequest(buf[:n], raddr)
+		s.handleDatagram(buf[:n], raddr)
 	}
 }
 
-// Close stops the server by closing its UDP connection.
+// Close shuts the server down: the closed flag stops new transfers, the
+// listen socket and every live transfer socket are closed (unblocking any
+// in-flight read), and it then waits for the transfers to unwind. Safe on
+// a nil receiver; repeated calls are harmless.
 func (s *Server) Close() error {
 	if s == nil {
 		return nil
 	}
-	if s.conn == nil {
-		return nil
+	s.mu.Lock()
+	s.closed = true
+	for x := range s.xfers {
+		_ = x.Close()
 	}
-	return s.conn.Close()
+	s.mu.Unlock()
+
+	var err error
+	if s.conn != nil {
+		err = s.conn.Close()
+	}
+	s.wg.Wait()
+	return err
 }
 
-// handleRequest dispatches a single incoming datagram.
-func (s *Server) handleRequest(data []byte, raddr *net.UDPAddr) {
+// handleDatagram parses one listen-socket datagram. Only RRQs are acted
+// on: ACKs and ERRORs belong to per-transfer TIDs and never arrive here,
+// and anything else is ignored (fail-closed silence).
+func (s *Server) handleDatagram(data []byte, raddr *net.UDPAddr) {
 	if len(data) < 4 {
 		return // too short for any valid TFTP packet
 	}
-
-	opcode := binary.BigEndian.Uint16(data[:2])
-
-	switch opcode {
-	case 1: // RRQ
-		s.handleRRQ(data, raddr)
-	case 4: // ACK
-		// ACKs are handled within the transfer goroutine for block N.
-		// Standalone ACKs arriving outside a transfer are ignored.
-	case 5: // ERROR
-		// Errors are handled within the transfer goroutine.
-		// Standalone error packets are ignored.
-	default:
-		// Unknown opcode — silently discard.
-	}
-}
-
-// handleRRQ processes a Read Request.
-func (s *Server) handleRRQ(data []byte, raddr *net.UDPAddr) {
-	// Parse filename: find the null terminator.
-	filenameEnd := -1
-	for i := 2; i < len(data); i++ {
-		if data[i] == 0 {
-			filenameEnd = i
-			break
-		}
-	}
-	if filenameEnd < 3 {
-		return // malformed — no filename
-	}
-	filename := string(data[2:filenameEnd])
-	if filename == "" {
-		return // malformed — empty filename
-	}
-
-	// Fail-closed: reject path-traversal characters before any lookup.
-	if strings.ContainsAny(filename, "/\\") {
-		s.sendError(raddr, 0, fmt.Sprintf("tftp: access denied: %s", filename))
+	if binary.BigEndian.Uint16(data[:2]) != opRRQ {
 		return
 	}
+	filename, mode, opts, ok := parseRRQ(data)
+	if !ok {
+		return // malformed — ignore; the source cannot be trusted
+	}
 
-	// Fail-closed: only known assets are served.
+	// Fail-closed: reject path separators before any lookup.
+	if strings.ContainsAny(filename, "/\\") {
+		s.sendError(raddr, 0, "access violation: bad filename")
+		return
+	}
 	assetPath, ok := knownAssets[filename]
 	if !ok {
-		s.sendError(raddr, 0, fmt.Sprintf("tftp: file not found: %s", filename))
+		s.sendError(raddr, 0, "file not found: "+filename)
 		return
 	}
-
-	assetData, err := assetFS.ReadFile(assetPath)
+	// Fail-closed: the bootloaders are binary; netascii is not served.
+	if !strings.EqualFold(mode, "octet") {
+		s.sendError(raddr, 0, "only octet mode is supported")
+		return
+	}
+	asset, err := assetFS.ReadFile(assetPath)
 	if err != nil {
-		s.sendError(raddr, 0, fmt.Sprintf("tftp: internal error"))
+		log.Printf("tftp: internal error reading %s: %v", assetPath, err)
 		return
 	}
 
-	// Check if client requested option negotiation (OACK).
-	// An RRQ with options is: [opcode:2 filename:var null:2 opt1:2 val1:var ...]
-	hasOptions := filenameEnd+1 < len(data)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.serveTransfer(&net.UDPAddr{IP: raddr.IP, Port: raddr.Port, Zone: raddr.Zone}, asset, opts)
+	}()
+}
 
-	if hasOptions {
-		// Send OACK with negotiated options, then wait for ACK(0).
-		opts := parseOptions(data)
-		s.handleNegotiatedTransfer(assetData, raddr, opts)
-	} else {
-		// No negotiation — send raw DATA block 1.
-		s.sendBlock(raddr, 1, assetData, 0)
+// serveTransfer runs one complete RRQ exchange on its own TID socket.
+func (s *Server) serveTransfer(client *net.UDPAddr, asset []byte, opts map[string]string) {
+	xfer, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 0})
+	if err != nil {
+		log.Printf("tftp: transfer socket: %v", err)
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = xfer.Close()
+		return
+	}
+	s.xfers[xfer] = struct{}{}
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.xfers, xfer)
+		s.mu.Unlock()
+		_ = xfer.Close()
+	}()
+
+	// --- option negotiation (RFC 2347) ---
+	// blksize: honored only within the RFC range; otherwise the transfer
+	// silently proceeds at the default 512.
+	blkSize := defaultBlksize
+	blkOK := false
+	if v, asked := opts["blksize"]; asked {
+		if n, err := strconv.Atoi(v); err == nil && n >= minBlksize && n <= maxBlksize {
+			blkSize, blkOK = n, true
+		}
+	}
+	// timeout: seconds, clamped to a sane lab-LAN range.
+	timeout := s.timeout
+	timeoutOK := false
+	if v, asked := opts["timeout"]; asked {
+		if n, err := strconv.Atoi(v); err == nil && n >= minTimeoutSecs && n <= maxTimeoutSecs {
+			timeout = time.Duration(n) * time.Second
+			timeoutOK = true
+		}
+	}
+
+	// Acknowledge exactly the options the client requested and we honor.
+	var oack [][2]string
+	if blkOK {
+		oack = append(oack, [2]string{"blksize", strconv.Itoa(blkSize)})
+	}
+	if _, asked := opts["tsize"]; asked {
+		oack = append(oack, [2]string{"tsize", strconv.Itoa(len(asset))})
+	}
+	if timeoutOK {
+		oack = append(oack, [2]string{"timeout", strconv.Itoa(int(timeout / time.Second))})
+	}
+
+	buf := make([]byte, maxPacket)
+	if len(oack) > 0 {
+		// The client must confirm the options with ACK(0) before data.
+		if !s.exchange(xfer, client, buf, buildOACK(oack), isOptsACK) {
+			return
+		}
+	}
+
+	// --- data transfer ---
+	for block := 1; ; block++ {
+		off := (int64(block) - 1) * int64(blkSize)
+		end := off + int64(blkSize)
+		if end > int64(len(asset)) {
+			end = int64(len(asset))
+		}
+		payload := asset[off:end]
+
+		pkt := buildDATA(uint16(block), payload)
+		want := block
+		if !s.exchange(xfer, client, buf, pkt, func(p []byte) bool {
+			return len(p) >= 4 &&
+				binary.BigEndian.Uint16(p[:2]) == opACK &&
+				binary.BigEndian.Uint16(p[2:4]) == uint16(want)
+		}) {
+			return
+		}
+		if len(payload) < blkSize {
+			return // short (or zero-length) block: end of transfer
+		}
+		if block == math.MaxUint16 {
+			// 16-bit block numbers cannot wrap; refuse rather than
+			// corrupt. Unreachable for assets of this size.
+			log.Printf("tftp: block number exhausted for %s", client)
+			return
+		}
 	}
 }
 
-// handleNegotiatedTransfer implements RFC 2347 option negotiation.
-func (s *Server) handleNegotiatedTransfer(assetData []byte, raddr *net.UDPAddr, opts map[string]string) {
-	// Build OACK: opcode 6 followed by null-terminated key-value pairs.
-	// RFC 2347: OACK = opcode(2) + options(null-terminated) + final null.
-	oack := make([]byte, 2, 64)
-	binary.BigEndian.PutUint16(oack[0:2], 6)
-	oack = append(oack, []byte("timeout\0008")...)
-	oack = append(oack, []byte("blksize\000512")...)
-
-	// tsize is the file size in bytes.
-	tsizeStr := fmt.Sprintf("tsize\000%d", len(assetData))
-	oack = append(oack, []byte(tsizeStr)...)
-	oack = append(oack, 0) // trailing null terminator
-
-	// Send OACK and wait for client ACK(0).
-	_, err := s.conn.WriteTo(oack, raddr)
-	if err != nil {
-		log.Printf("tftp: oack write: %v", err)
-		return
-	}
-
-	// Wait for ACK(0) — the client's acknowledgement of the options.
-	// We'll use a 3-second deadline for option negotiation.
-	s.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	ackBuf := make([]byte, 65535)
-	n, _, err := s.conn.ReadFromUDP(ackBuf)
-	if err != nil {
-		log.Printf("tftp: oack wait: %v", err)
-		return
-	}
-	s.conn.SetReadDeadline(time.Time{}) // reset
-
-	// Validate ACK(0).
-	if n < 4 {
-		return // too short
-	}
-	if binary.BigEndian.Uint16(ackBuf[:2]) != 4 { // ACK opcode
-		return
-	}
-	blockNum := binary.BigEndian.Uint16(ackBuf[2:4])
-	if blockNum != 0 {
-		return // not an options ACK
-	}
-
-	// Now send DATA blocks starting at block 1.
-	blockSize := 512 // default blksize
-	if bn, ok := opts["blksize"]; ok {
-		if b, err := parseUint32(bn); err == nil && b > 0 {
-			blockSize = int(b)
+// exchange sends pkt and waits for a response from client satisfying
+// match, retransmitting pkt up to s.retxMax times. It reports false when
+// the transfer was abandoned: timeout exhausted, client ERROR, or
+// shutdown (Close closes the transfer socket, unblocking the read).
+func (s *Server) exchange(xfer *net.UDPConn, client *net.UDPAddr, buf, pkt []byte, match func([]byte) bool) bool {
+	for attempt := 0; ; attempt++ {
+		if _, err := xfer.WriteToUDP(pkt, client); err != nil {
+			log.Printf("tftp: write to %s: %v", client, err)
+			return false
 		}
-	}
-	if blockSize > 65535 {
-		blockSize = 65535
-	}
-
-	s.sendBlock(raddr, 1, assetData, blockSize)
-}
-
-// sendBlock sends a DATA packet and then waits for ACKs, sending subsequent
-// blocks until the entire asset is delivered.
-func (s *Server) sendBlock(raddr *net.UDPAddr, blockNum uint16, assetData []byte, blockSize int) {
-	// Default to 512 if not specified.
-	if blockSize <= 0 {
-		blockSize = 512
-	}
-
-	// Calculate the end of this block's data.
-	dataEnd := int(blockNum) * blockSize
-	if dataEnd > len(assetData) {
-		dataEnd = len(assetData)
-	}
-
-	// Build DATA packet.
-	pkt := make([]byte, 2+2, dataEnd-2+1)
-	binary.BigEndian.PutUint16(pkt[0:2], 3) // opcode 3 = DATA
-	binary.BigEndian.PutUint16(pkt[2:4], blockNum)
-	copy(pkt[4:], assetData[:dataEnd])
-
-	_, err := s.conn.WriteTo(pkt, raddr)
-	if err != nil {
-		log.Printf("tftp: data write block %d: %v", blockNum, err)
-		return
-	}
-
-	// If this was the last block, we're done.
-	if dataEnd < len(assetData) {
-		// Wait for ACK to continue transfer.
-		ackBuf := make([]byte, 65535)
-		_, _, err = s.conn.ReadFromUDP(ackBuf)
-		if err != nil {
-			log.Printf("tftp: ack read block %d: %v", blockNum, err)
-			return
-		}
-
-		// Process the ACK or ERROR.
-		if len(ackBuf) < 4 {
-			return
-		}
-		ackOpcode := binary.BigEndian.Uint16(ackBuf[:2])
-
-		switch ackOpcode {
-		case 4: // ACK
-			ackBlock := binary.BigEndian.Uint16(ackBuf[2:4])
-			if ackBlock == blockNum {
-				// Success — next block.
-				nextBlock := blockNum + 1
-				if int(nextBlock)*blockSize >= len(assetData) {
-					return // done
+		for {
+			_ = xfer.SetReadDeadline(time.Now().Add(s.timeout))
+			n, from, err := xfer.ReadFromUDP(buf)
+			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					break // deadline: fall through to retransmit
 				}
-				s.sendBlock(raddr, nextBlock, assetData, blockSize)
+				return false // socket closed (shutdown) or fatal
 			}
-		case 5: // ERROR
-			// Client sent an error — stop transfer.
-			return
+			// Compare address fields to reject spoofed sources.
+			if from.IP == nil || from.Port != client.Port ||
+				!from.IP.Equal(client.IP) || from.Zone != client.Zone {
+				continue
+			}
+			resp := buf[:n]
+			if len(resp) >= 4 && binary.BigEndian.Uint16(resp[:2]) == opERROR {
+				msg := strings.TrimRight(string(resp[4:]), "\x00")
+				log.Printf("tftp: %s aborted the transfer: ERROR %d: %s",
+					client, binary.BigEndian.Uint16(resp[2:4]), msg)
+				return false
+			}
+			if match(resp) {
+				return true
+			}
+			// Mismatched or stale packet: keep waiting for the current one.
 		}
+		if attempt >= s.retxMax {
+			log.Printf("tftp: %s never acknowledged; giving up after %d retransmits", client, attempt)
+			return false
+		}
+		log.Printf("tftp: retransmitting to %s (%d/%d)", client, attempt+1, s.retxMax)
 	}
 }
 
-// sendError sends a TFTP ERROR packet for the given errcode and msg.
-func (s *Server) sendError(raddr *net.UDPAddr, errcode uint16, msg string) {
-	pkt := make([]byte, 2+2+len(msg)+1)     // opcode + errcode + msg + null
-	binary.BigEndian.PutUint16(pkt[0:2], 5) // ERROR opcode
-	binary.BigEndian.PutUint16(pkt[2:4], errcode)
-	copy(pkt[4:], msg)
-	pkt[len(pkt)-1] = 0 // null terminator
-
-	_, err := s.conn.WriteTo(pkt, raddr)
-	if err != nil {
+// sendError sends a TFTP ERROR packet from the listen socket. Pre-transfer
+// rejections (unknown file, bad mode) conventionally come from the server's
+// well-known port.
+func (s *Server) sendError(to *net.UDPAddr, code uint16, msg string) {
+	pkt := make([]byte, 4, 4+len(msg)+1)
+	binary.BigEndian.PutUint16(pkt, opERROR)
+	binary.BigEndian.PutUint16(pkt[2:], code)
+	pkt = append(pkt, msg...)
+	pkt = append(pkt, 0) // null-terminated message
+	if _, err := s.conn.WriteToUDP(pkt, to); err != nil {
 		log.Printf("tftp: error write: %v", err)
 	}
 }
 
-// assetData returns the embedded asset bytes for the given filename, or
-// (nil, false) if the name is unknown. This is the fail-closed lookup
-// used by tests and (optionally) by the HTTP handler.
-func assetData(name string) ([]byte, bool) {
-	if name == "" {
-		return nil, false
+// buildOACK renders an OACK: opcode followed by null-terminated
+// option-name/value pairs (RFC 2347 — every value is null-terminated;
+// there is no extra trailing null).
+func buildOACK(pairs [][2]string) []byte {
+	pkt := make([]byte, 2, 2+32*len(pairs))
+	binary.BigEndian.PutUint16(pkt, opOACK)
+	for _, p := range pairs {
+		pkt = append(pkt, p[0]...)
+		pkt = append(pkt, 0)
+		pkt = append(pkt, p[1]...)
+		pkt = append(pkt, 0)
 	}
-	if strings.ContainsAny(name, "/\\") {
+	return pkt
+}
+
+// buildDATA renders a DATA packet: opcode, 16-bit block number, payload.
+func buildDATA(block uint16, payload []byte) []byte {
+	pkt := make([]byte, 4, 4+len(payload))
+	binary.BigEndian.PutUint16(pkt, opDATA)
+	binary.BigEndian.PutUint16(pkt[2:], block)
+	return append(pkt, payload...)
+}
+
+// isOptsACK matches the ACK(0) a client sends to confirm an OACK.
+func isOptsACK(p []byte) bool {
+	return len(p) >= 4 &&
+		binary.BigEndian.Uint16(p[:2]) == opACK &&
+		binary.BigEndian.Uint16(p[2:4]) == 0
+}
+
+// parseRRQ splits an RRQ datagram into filename, mode, and options.
+// Wire format: opcode(2) filename\0 mode\0 [optname\0 optval\0]*.
+// It reports ok=false for datagrams without a properly terminated
+// filename and mode; trailing option garbage is dropped silently.
+func parseRRQ(data []byte) (filename, mode string, opts map[string]string, ok bool) {
+	if len(data) < 4 {
+		return "", "", nil, false
+	}
+	// strAt returns the null-terminated string starting at i and the
+	// index just past its terminator.
+	strAt := func(i int) (string, int, bool) {
+		for j := i; j < len(data); j++ {
+			if data[j] == 0 {
+				return string(data[i:j]), j + 1, true
+			}
+		}
+		return "", i, false
+	}
+
+	filename, i, ok1 := strAt(2)
+	if !ok1 || filename == "" {
+		return "", "", nil, false
+	}
+	mode, i, ok2 := strAt(i)
+	if !ok2 || mode == "" {
+		return "", "", nil, false
+	}
+
+	opts = make(map[string]string)
+	for i < len(data) {
+		k, j, okk := strAt(i)
+		if !okk || k == "" {
+			break
+		}
+		v, j2, okv := strAt(j)
+		if !okv {
+			break
+		}
+		opts[k] = v
+		i = j2
+	}
+	return filename, mode, opts, true
+}
+
+// assetData returns the embedded asset bytes for the given filename, or
+// (nil, false) if the name is unknown or unsafe. This is the same
+// fail-closed lookup the server uses, exposed for tests.
+func assetData(name string) ([]byte, bool) {
+	if name == "" || strings.ContainsAny(name, "/\\") {
 		return nil, false
 	}
 	path, ok := knownAssets[name]
@@ -339,86 +473,4 @@ func assetData(name string) ([]byte, bool) {
 		return nil, false
 	}
 	return data, true
-}
-
-// parseOptions extracts TFTP options from an RRQ datagram.
-// The options follow the filename+null: [opt:2 val:var ...].
-func parseOptions(data []byte) map[string]string {
-	opts := make(map[string]string)
-	if len(data) < 4 {
-		return opts
-	}
-
-	// Find the null terminator of the filename.
-	filenameEnd := -1
-	for i := 2; i < len(data); i++ {
-		if data[i] == 0 {
-			filenameEnd = i
-			break
-		}
-	}
-	if filenameEnd < 0 {
-		return opts
-	}
-
-	// Parse key-null-value triplets.
-	for i := filenameEnd + 1; i+3 < len(data); {
-		// Find null for key.
-		keyEnd := -1
-		for j := i; j < len(data); j++ {
-			if data[j] == 0 {
-				keyEnd = j
-				break
-			}
-		}
-		if keyEnd < 0 {
-			break
-		}
-		key := string(data[i:keyEnd])
-
-		// Find null for value.
-		valStart := keyEnd + 1
-		valEnd := -1
-		for j := valStart; j < len(data); j++ {
-			if data[j] == 0 {
-				valEnd = j
-				break
-			}
-		}
-		if valEnd < 0 {
-			break
-		}
-		val := string(data[valStart:valEnd])
-
-		opts[key] = val
-
-		i = valEnd + 1
-	}
-	return opts
-}
-
-// getOption looks up a single option from the parsed options map.
-// Returns the value and true if found, or "" and false if not.
-func getOption(opts map[string]string, key string) (string, bool) {
-	v, ok := opts[key]
-	return v, ok
-}
-
-// parseUint32 parses a string as a uint32.
-func parseUint32(s string) (uint32, error) {
-	if len(s) == 0 {
-		return 0, fmt.Errorf("tftp: invalid uint32 %q", s)
-	}
-	var v uint64
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < '0' || c > '9' {
-			return 0, fmt.Errorf("tftp: invalid uint32 %q", s)
-		}
-		v = v*10 + uint64(c-'0')
-		if v > 0xFFFFFFFF {
-			return 0, fmt.Errorf("tftp: uint32 overflow %q", s)
-		}
-	}
-	return uint32(v), nil
 }

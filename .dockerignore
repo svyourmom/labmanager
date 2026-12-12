@@ -1,0 +1,21 @@
+# Exclude local build artifacts and non-essential files
+*.exe
+labmanagerd
+labmanagerctl
+*.so
+*.a
+vendor/
+.git/
+*.md
+Makefile
+scripts/
+*.sh
+*.test
+*.out
+*.log
+node_modules/
+.dockerignore
+Dockerfile
+docker-compose.yml
+PRD.json
+progress.txt

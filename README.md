@@ -12,8 +12,8 @@
 > WoL-backed lab switching, the UEFI NVRAM + Windows dirty-bit
 > capture/deploy guardrails, offline image injection, 4 MiB
 > fixed-chunk delta sync, and the embedded TFTP server — nodes still cannot
-> PXE-boot end-to-end because US-012 Web UI is not yet complete, so
-> nothing user-facing works yet). Track progress via the
+> PXE-boot end-to-end because US-012 Web UI is not yet complete). Track
+> progress via the
 > [story issues](https://github.com/svyourmom/labmanager/issues?q=label%3Astory).
 
 Bare-metal lab state manager: snapshot and restore per-node disk images across a
@@ -71,6 +71,9 @@ make check               # per-story gates: vet + test + shellcheck
 
 Note: the server and CLI are functional. PXE boot requires the embedded
 TFTP server (`labmanagerd --tftp :69`) which serves iPXE bootloaders.
+A single `docker-compose.yml` (split-volume layout) is provided; Docker
+packaging was deferred due to the absence of a container runtime in this
+environment.
 
 ## Repository layout (planned)
 

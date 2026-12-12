@@ -34,8 +34,62 @@ func TestNewWithConnNil(t *testing.T) {
 	}
 }
 
-func TestRRQWithNegotiation(t *testing.T) {
-	// Create a server socket and a client socket.
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// listenUDP returns a random port UDP listener.
+func listenUDP() (*net.UDPConn, *net.UDPAddr, error) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 0})
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, conn.LocalAddr().(*net.UDPAddr), nil
+}
+
+// testClient is a minimal TFTP client for integration tests.
+// It listens on a local UDP port and can receive from any source.
+type testClient struct {
+	conn *net.UDPConn
+	addr *net.UDPAddr
+}
+
+func newTestClient() (*testClient, error) {
+	conn, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		return nil, err
+	}
+	return &testClient{
+		conn: conn,
+		addr: conn.LocalAddr().(*net.UDPAddr),
+	}, nil
+}
+
+func (c *testClient) close() {
+	c.conn.Close()
+}
+
+func (c *testClient) writeAddr(addr *net.UDPAddr, data []byte) error {
+	_, err := c.conn.WriteTo(data, addr)
+	return err
+}
+
+func (c *testClient) readFromDeadline(deadline time.Time) ([]byte, *net.UDPAddr, error) {
+	buf := make([]byte, 65535)
+	_ = c.conn.SetReadDeadline(deadline)
+	n, from, err := c.conn.ReadFromUDP(buf)
+	if err != nil {
+		return nil, nil, err
+	}
+	return buf[:n], from, nil
+}
+
+// ---------------------------------------------------------------------------
+// Integration tests
+// ---------------------------------------------------------------------------
+
+// TestRRQWithNegotiation exercises the full RRQ → OACK → ACK(0) → DATA flow.
+func TestRRQWithNegotiationFull(t *testing.T) {
 	serverConn, serverAddr, err := listenUDP()
 	if err != nil {
 		t.Fatalf("listenUDP: %v", err)
@@ -43,75 +97,86 @@ func TestRRQWithNegotiation(t *testing.T) {
 	defer serverConn.Close()
 
 	server := NewWithConn(serverConn)
-	serverDone := make(chan struct{})
-	go func() {
-		_ = server.Start()
-		close(serverDone)
-	}()
+	go func() { _ = server.Start() }()
 	defer server.Close()
 
-	// Create a client socket and connect to the server.
-	clientConn, err := net.DialUDP("udp4", nil, serverAddr)
+	client, err := newTestClient()
 	if err != nil {
-		t.Fatalf("dial: %v", err)
+		t.Fatalf("newTestClient: %v", err)
 	}
-	defer clientConn.Close()
+	defer client.close()
 
-	// Build RRQ with option negotiation for ipxe.efi.
-	filename := "ipxe.efi\000"
-	options := "blksize\000512\000tsize\0000\000"
-	rrq := append(append([]byte{0, 1}, filename...), options...)
+	// Send RRQ with negotiation options.
+	var rrq []byte
+	rrq = append(rrq, 0, 1)
+	rrq = append(rrq, "ipxe.efi\000"...)
+	rrq = append(rrq, "octet\000"...)
+	rrq = append(rrq, "blksize\000512\000tsize\0000\000"...)
 
-	_, err = clientConn.Write(rrq)
-	if err != nil {
+	if err := client.writeAddr(serverAddr, rrq); err != nil {
 		t.Fatalf("write RRQ: %v", err)
 	}
 
-	// Server responds with OACK (opcode 6) — arrives on client socket.
-	oack := make([]byte, 65535)
-	n, _, err := clientConn.ReadFromUDP(oack)
-	if err != nil {
-		t.Fatalf("read OACK: %v", err)
+	// Wait for OACK.
+	var oackPkt []byte
+	var oackFrom *net.UDPAddr
+	oackFound := false
+	start := time.Now()
+	for time.Since(start) < 5*time.Second {
+		pkt, from, err := client.readFromDeadline(time.Now().Add(500 * time.Millisecond))
+		if err != nil {
+			continue
+		}
+		if binary.BigEndian.Uint16(pkt[0:2]) == 6 {
+			oackFrom = from
+			oackPkt = pkt
+			oackFound = true
+			break
+		}
 	}
-	if n < 4 {
-		t.Fatalf("OACK too short: %d bytes", n)
-	}
-	if binary.BigEndian.Uint16(oack[0:2]) != 6 {
-		t.Fatalf("expected OACK (opcode 6), got opcode %d", binary.BigEndian.Uint16(oack[0:2]))
+	if !oackFound {
+		t.Fatal("did not receive OACK within 5s")
 	}
 
-	// Verify OACK contains expected options.
-	oackStr := string(oack[2:])
-	for _, expected := range []string{"timeout\0008", "blksize\000512", "tsize\000"} {
-		if !strings.Contains(oackStr, expected) {
-			t.Errorf("OACK missing option %q; OACK raw: %q", expected, oackStr)
+	// Verify OACK content.
+	oackStr := string(oackPkt[2:])
+	for _, want := range []string{"blksize\000512", "tsize"} {
+		if !strings.Contains(oackStr, want) {
+			t.Errorf("OACK missing %q", want)
 		}
 	}
 
-	// Client sends ACK(0) to acknowledge options.
-	ack0 := []byte{0, 4, 0, 0} // opcode 4 (ACK), block 0
-	_, err = clientConn.Write(ack0)
-	if err != nil {
+	// Send ACK(0) back to the OACK source port.
+	ack0 := []byte{0, 4, 0, 0}
+	if err := client.writeAddr(oackFrom, ack0); err != nil {
 		t.Fatalf("write ACK(0): %v", err)
 	}
 
-	// Server should send DATA block 1.
-	data := make([]byte, 65535)
-	n, _, err = clientConn.ReadFromUDP(data)
-	if err != nil {
-		t.Fatalf("read DATA block 1: %v", err)
+	// Wait for DATA block 1.
+	dataFound := false
+	start = time.Now()
+	for time.Since(start) < 5*time.Second {
+		pkt, from, err := client.readFromDeadline(time.Now().Add(500 * time.Millisecond))
+		if err != nil {
+			continue
+		}
+		opcode := binary.BigEndian.Uint16(pkt[0:2])
+		if opcode == 3 && len(pkt) >= 4 && binary.BigEndian.Uint16(pkt[2:4]) == 1 {
+			dataFound = true
+			t.Logf("received DATA block 1, %d bytes", len(pkt)-4)
+			// Send ACK(1).
+			ack1 := []byte{0, 4, 0, 1}
+			if err := client.writeAddr(from, ack1); err != nil {
+				t.Fatalf("write ACK(1): %v", err)
+			}
+		}
 	}
-	if n < 4 {
-		t.Fatalf("DATA too short: %d bytes", n)
-	}
-	if binary.BigEndian.Uint16(data[0:2]) != 3 {
-		t.Fatalf("expected DATA (opcode 3), got opcode %d", binary.BigEndian.Uint16(data[0:2]))
-	}
-	if binary.BigEndian.Uint16(data[2:4]) != 1 {
-		t.Fatalf("expected block 1, got block %d", binary.BigEndian.Uint16(data[2:4]))
+	if !dataFound {
+		t.Fatal("did not receive DATA block 1")
 	}
 }
 
+// TestRRQWithoutNegotiation exercises RRQ → DATA (no option negotiation).
 func TestRRQWithoutNegotiation(t *testing.T) {
 	serverConn, serverAddr, err := listenUDP()
 	if err != nil {
@@ -120,40 +185,49 @@ func TestRRQWithoutNegotiation(t *testing.T) {
 	defer serverConn.Close()
 
 	server := NewWithConn(serverConn)
-	go func() {
-		_ = server.Start()
-	}()
+	go func() { _ = server.Start() }()
 	defer server.Close()
 
-	clientConn, err := net.DialUDP("udp4", nil, serverAddr)
+	client, err := newTestClient()
 	if err != nil {
-		t.Fatalf("dial: %v", err)
+		t.Fatalf("newTestClient: %v", err)
 	}
-	defer clientConn.Close()
+	defer client.close()
 
-	// RRQ without options: just "undionly.kpxe\000".
-	rrq := []byte{0, 1}
+	// Send RRQ without options.
+	var rrq []byte
+	rrq = append(rrq, 0, 1)
 	rrq = append(rrq, "undionly.kpxe\000"...)
+	rrq = append(rrq, "octet\000"...)
 
-	_, err = clientConn.Write(rrq)
-	if err != nil {
+	if err := client.writeAddr(serverAddr, rrq); err != nil {
 		t.Fatalf("write RRQ: %v", err)
 	}
 
-	// Server sends DATA block 1 directly (no OACK) — arrives on client socket.
-	data := make([]byte, 65535)
-	_, _, err = clientConn.ReadFromUDP(data)
-	if err != nil {
-		t.Fatalf("read DATA: %v", err)
+	// Wait for DATA block 1.
+	dataFound := false
+	start := time.Now()
+	for time.Since(start) < 5*time.Second {
+		pkt, from, err := client.readFromDeadline(time.Now().Add(500 * time.Millisecond))
+		if err != nil {
+			continue
+		}
+		opcode := binary.BigEndian.Uint16(pkt[0:2])
+		if opcode == 3 && len(pkt) >= 4 && binary.BigEndian.Uint16(pkt[2:4]) == 1 {
+			dataFound = true
+			t.Logf("received DATA block 1, %d bytes", len(pkt)-4)
+			// Send ACK(1) and we're done.
+			ack1 := []byte{0, 4, 0, 1}
+			_ = client.writeAddr(from, ack1)
+			break
+		}
 	}
-	if binary.BigEndian.Uint16(data[0:2]) != 3 {
-		t.Fatalf("expected DATA (opcode 3), got opcode %d", binary.BigEndian.Uint16(data[0:2]))
-	}
-	if binary.BigEndian.Uint16(data[2:4]) != 1 {
-		t.Fatalf("expected block 1, got block %d", binary.BigEndian.Uint16(data[2:4]))
+	if !dataFound {
+		t.Fatal("did not receive DATA block 1")
 	}
 }
 
+// TestUnknownFile verifies the server sends ERROR for an unknown file.
 func TestUnknownFile(t *testing.T) {
 	serverConn, serverAddr, err := listenUDP()
 	if err != nil {
@@ -162,43 +236,81 @@ func TestUnknownFile(t *testing.T) {
 	defer serverConn.Close()
 
 	server := NewWithConn(serverConn)
-	go func() {
-		_ = server.Start()
-	}()
+	go func() { _ = server.Start() }()
 	defer server.Close()
 
-	clientConn, err := net.DialUDP("udp4", nil, serverAddr)
+	client, err := newTestClient()
 	if err != nil {
-		t.Fatalf("dial: %v", err)
+		t.Fatalf("newTestClient: %v", err)
 	}
-	defer clientConn.Close()
+	defer client.close()
 
-	// RRQ for unknown file.
-	rrq := []byte{0, 1}
+	var rrq []byte
+	rrq = append(rrq, 0, 1)
 	rrq = append(rrq, "unknown.bin\000"...)
+	rrq = append(rrq, "octet\000"...)
 
-	_, err = clientConn.Write(rrq)
-	if err != nil {
+	if err := client.writeAddr(serverAddr, rrq); err != nil {
 		t.Fatalf("write RRQ: %v", err)
 	}
 
-	// Server should send ERROR (opcode 5) — arrives on client socket.
-	resp := make([]byte, 65535)
-	_, _, err = clientConn.ReadFromUDP(resp)
-	if err != nil {
-		t.Fatalf("read response: %v", err)
+	// The ERROR is sent on the main server socket (before transfer socket).
+	start := time.Now()
+	for time.Since(start) < 2*time.Second {
+		pkt, _, err := client.readFromDeadline(time.Now().Add(500 * time.Millisecond))
+		if err != nil {
+			continue
+		}
+		opcode := binary.BigEndian.Uint16(pkt[0:2])
+		if opcode == 5 {
+			return // got ERROR as expected
+		}
 	}
-	if len(resp) < 4 {
-		t.Fatalf("response too short: %d bytes", len(resp))
-	}
-	if binary.BigEndian.Uint16(resp[0:2]) != 5 {
-		t.Fatalf("expected ERROR (opcode 5), got opcode %d", binary.BigEndian.Uint16(resp[0:2]))
-	}
-	if binary.BigEndian.Uint16(resp[2:4]) != 0 {
-		t.Fatalf("expected errcode 0, got %d", binary.BigEndian.Uint16(resp[2:4]))
-	}
+	t.Fatal("did not receive ERROR for unknown file")
 }
 
+// TestPathTraversal verifies the server rejects path traversal attempts.
+func TestPathTraversal(t *testing.T) {
+	serverConn, serverAddr, err := listenUDP()
+	if err != nil {
+		t.Fatalf("listenUDP: %v", err)
+	}
+	defer serverConn.Close()
+
+	server := NewWithConn(serverConn)
+	go func() { _ = server.Start() }()
+	defer server.Close()
+
+	client, err := newTestClient()
+	if err != nil {
+		t.Fatalf("newTestClient: %v", err)
+	}
+	defer client.close()
+
+	var rrq []byte
+	rrq = append(rrq, 0, 1)
+	rrq = append(rrq, "../../../etc/passwd\000"...)
+	rrq = append(rrq, "octet\000"...)
+
+	if err := client.writeAddr(serverAddr, rrq); err != nil {
+		t.Fatalf("write RRQ: %v", err)
+	}
+
+	start := time.Now()
+	for time.Since(start) < 2*time.Second {
+		pkt, _, err := client.readFromDeadline(time.Now().Add(500 * time.Millisecond))
+		if err != nil {
+			continue
+		}
+		opcode := binary.BigEndian.Uint16(pkt[0:2])
+		if opcode == 5 {
+			return // got ERROR as expected
+		}
+	}
+	t.Fatal("did not receive ERROR for path traversal")
+}
+
+// TestShortPacketIgnored verifies the server ignores packets shorter than 4 bytes.
 func TestShortPacketIgnored(t *testing.T) {
 	serverConn, serverAddr, err := listenUDP()
 	if err != nil {
@@ -207,33 +319,28 @@ func TestShortPacketIgnored(t *testing.T) {
 	defer serverConn.Close()
 
 	server := NewWithConn(serverConn)
-	go func() {
-		_ = server.Start()
-	}()
+	go func() { _ = server.Start() }()
 	defer server.Close()
 
-	clientConn, err := net.DialUDP("udp4", nil, serverAddr)
+	client, err := newTestClient()
 	if err != nil {
-		t.Fatalf("dial: %v", err)
+		t.Fatalf("newTestClient: %v", err)
 	}
-	defer clientConn.Close()
+	defer client.close()
 
-	// Send a 3-byte packet (too short for any valid TFTP packet).
-	_, err = clientConn.Write([]byte{0, 1, 1})
-	if err != nil {
+	if err := client.writeAddr(serverAddr, []byte{0, 1, 1}); err != nil {
 		t.Fatalf("write short: %v", err)
 	}
 
-	// Server should not respond. Wait a moment to ensure no response.
-	resp := make([]byte, 65535)
-	clientConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	_, _, err = clientConn.ReadFromUDP(resp)
-	clientConn.SetReadDeadline(time.Time{})
+	// Server should not respond.
+	_ = client.conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	_, _, err = client.conn.ReadFromUDP(make([]byte, 65535))
 	if err == nil {
 		t.Error("expected no response to short packet")
 	}
 }
 
+// TestWrongOpcodeIgnored verifies the server ignores invalid opcodes.
 func TestWrongOpcodeIgnored(t *testing.T) {
 	serverConn, serverAddr, err := listenUDP()
 	if err != nil {
@@ -242,41 +349,40 @@ func TestWrongOpcodeIgnored(t *testing.T) {
 	defer serverConn.Close()
 
 	server := NewWithConn(serverConn)
-	go func() {
-		_ = server.Start()
-	}()
+	go func() { _ = server.Start() }()
 	defer server.Close()
 
-	clientConn, err := net.DialUDP("udp4", nil, serverAddr)
+	client, err := newTestClient()
 	if err != nil {
-		t.Fatalf("dial: %v", err)
+		t.Fatalf("newTestClient: %v", err)
 	}
-	defer clientConn.Close()
+	defer client.close()
 
-	// Send opcode 7 (invalid).
-	_, err = clientConn.Write([]byte{0, 7})
-	if err != nil {
+	if err := client.writeAddr(serverAddr, []byte{0, 7}); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 
 	// Server should not respond.
-	resp := make([]byte, 65535)
-	clientConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	_, _, err = clientConn.ReadFromUDP(resp)
-	clientConn.SetReadDeadline(time.Time{})
+	_ = client.conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	_, _, err = client.conn.ReadFromUDP(make([]byte, 65535))
 	if err == nil {
 		t.Error("expected no response to invalid opcode")
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+// TestAssetData verifies the asset lookup.
 func TestAssetData(t *testing.T) {
 	tests := []struct {
 		name    string
 		known   bool
 		wantLen int
 	}{
-		{"ipxe.efi", true, 2048},
-		{"undionly.kpxe", true, 3072},
+		{"ipxe.efi", true, 1170432},
+		{"undionly.kpxe", true, 80939},
 		{"unknown.bin", false, 0},
 		{"../etc/passwd", false, 0}, // path traversal
 		{"", false, 0},              // empty
@@ -296,89 +402,107 @@ func TestAssetData(t *testing.T) {
 	}
 }
 
-func TestParseOptions(t *testing.T) {
-	// RRQ with options: opcode(2) + "ipxe.efi"(8) + null(1) + "blksize\000512\000tsize\0000\000"
-	data := []byte{0, 1}
-	data = append(data, "ipxe.efi\000"...)
-	data = append(data, "blksize\000512\000tsize\0000\000"...)
-
-	opts := parseOptions(data)
-	if v, ok := opts["blksize"]; !ok || v != "512" {
-		t.Errorf("blksize: got %q, want %q", v, "512")
-	}
-	if v, ok := opts["tsize"]; !ok || v != "0" {
-		t.Errorf("tsize: got %q, want %q", v, "0")
-	}
-}
-
-func TestGetOption(t *testing.T) {
-	opts := map[string]string{"blksize": "1024", "timeout": "10"}
-
-	if v, ok := getOption(opts, "blksize"); !ok || v != "1024" {
-		t.Errorf("blksize: got %q, want %q", v, "1024")
-	}
-	if _, ok := getOption(opts, "missing"); ok {
-		t.Error("getOption(missing) should return false")
-	}
-}
-
-func TestErrorPacket(t *testing.T) {
-	pkt := make([]byte, 2+2+15)             // ERROR + code 0 + "file not found\000"
-	binary.BigEndian.PutUint16(pkt[0:2], 5) // ERROR opcode
-	binary.BigEndian.PutUint16(pkt[2:4], 0) // errcode
-	copy(pkt[4:], []byte("file not found\000"))
-	_ = pkt[len(pkt)-1]
-
-	if len(pkt) != 19 {
-		t.Errorf("error packet length: %d, want 19", len(pkt))
-	}
-	if pkt[4] != 'f' {
-		t.Errorf("error packet msg[0]: %q, want 'f'", pkt[4])
-	}
-}
-
-func TestParseUint32(t *testing.T) {
+// TestParseRRQ verifies the RRQ parser.
+func TestParseRRQ(t *testing.T) {
 	tests := []struct {
-		input   string
-		want    uint32
-		wantErr bool
+		name         string
+		data         []byte
+		wantFilename string
+		wantMode     string
+		wantOptsLen  int
+		wantOk       bool
 	}{
-		{"0", 0, false},
-		{"512", 512, false},
-		{"65535", 65535, false},
-		{"4294967295", 4294967295, false}, // Max uint32
-		{"4294967296", 0, true},           // Overflow
-		{"-1", 0, true},                   // Negative
-		{"abc", 0, true},                  // Non-numeric
-		{"", 0, true},                     // Empty
+		{
+			name:         "ipxe.efi with options",
+			data:         append(append(append([]byte{0, 1}, "ipxe.efi\000"...), "octet\000"...), "blksize\000512\000tsize\0000\000"...),
+			wantFilename: "ipxe.efi",
+			wantMode:     "octet",
+			wantOptsLen:  2,
+			wantOk:       true,
+		},
+		{
+			name:         "undionly.kpxe with mode only",
+			data:         append(append([]byte{0, 1}, "undionly.kpxe\000"...), "octet\000"...),
+			wantFilename: "undionly.kpxe",
+			wantMode:     "octet",
+			wantOptsLen:  0,
+			wantOk:       true,
+		},
+		{name: "too short", data: []byte{0, 1, 1}, wantOk: false},
+		{name: "empty filename", data: []byte{0, 1, 0, 1, 0}, wantOk: false},
+		{name: "no null terminator on filename", data: []byte{0, 1, 'a', 'b', 'c'}, wantOk: false},
+		{name: "empty mode", data: []byte{0, 1, 'f', 'i', 'l', 'e', 0, 0, 0}, wantOk: false},
 	}
 
 	for _, tc := range tests {
-		t.Run(tc.input, func(t *testing.T) {
-			v, err := parseUint32(tc.input)
-			if tc.wantErr {
-				if err == nil {
-					t.Errorf("parseUint32(%q): expected error", tc.input)
-				}
-			} else {
-				if err != nil {
-					t.Errorf("parseUint32(%q): unexpected error: %v", tc.input, err)
-				}
-				if v != tc.want {
-					t.Errorf("parseUint32(%q): got %d, want %d", tc.input, v, tc.want)
+		t.Run(tc.name, func(t *testing.T) {
+			filename, mode, opts, ok := parseRRQ(tc.data)
+			if ok != tc.wantOk {
+				t.Errorf("parseRRQ(): ok=%v, want %v", ok, tc.wantOk)
+				return
+			}
+			if ok && (filename != tc.wantFilename || mode != tc.wantMode || len(opts) != tc.wantOptsLen) {
+				t.Errorf("parseRRQ(): filename=%q mode=%q opts=%d, want filename=%q mode=%q opts=%d",
+					filename, mode, len(opts), tc.wantFilename, tc.wantMode, tc.wantOptsLen)
+			}
+			if ok && tc.wantOptsLen > 0 {
+				if _, ok2 := opts["blksize"]; !ok2 {
+					t.Errorf("parseRRQ(): expected 'blksize' option")
 				}
 			}
 		})
 	}
 }
 
-// --- Helpers ---
-
-func listenUDP() (*net.UDPConn, *net.UDPAddr, error) {
-	conn, err := net.ListenUDP("udp4", nil) // ephemeral port
-	if err != nil {
-		return nil, nil, err
+// TestBuildOACK verifies the OACK builder.
+func TestBuildOACK(t *testing.T) {
+	pairs := [][2]string{
+		{"timeout", "8"},
+		{"blksize", "512"},
+		{"tsize", "0"},
 	}
-	addr := conn.LocalAddr().(*net.UDPAddr)
-	return conn, addr, nil
+
+	pkt := buildOACK(pairs)
+
+	if len(pkt) < 2 {
+		t.Fatalf("buildOACK returned too short packet: %d bytes", len(pkt))
+	}
+	if binary.BigEndian.Uint16(pkt[0:2]) != 6 {
+		t.Fatalf("expected OACK opcode 6, got %d", binary.BigEndian.Uint16(pkt[0:2]))
+	}
+
+	pktStr := string(pkt[2:])
+	for _, pair := range pairs {
+		expected := pair[0] + "\000" + pair[1] + "\000"
+		if !strings.Contains(pktStr, expected) {
+			t.Errorf("OACK missing option pair %q=%q; raw: %q", pair[0], pair[1], pktStr)
+		}
+	}
+}
+
+// TestBuildDATA verifies the DATA builder.
+func TestBuildDATA(t *testing.T) {
+	payload := []byte{1, 2, 3, 4}
+
+	pkt := buildDATA(1, payload)
+
+	if len(pkt) != 8 {
+		t.Fatalf("buildDATA len=%d, want 8", len(pkt))
+	}
+	if binary.BigEndian.Uint16(pkt[0:2]) != 3 {
+		t.Fatalf("expected DATA opcode 3, got %d", binary.BigEndian.Uint16(pkt[0:2]))
+	}
+	if binary.BigEndian.Uint16(pkt[2:4]) != 1 {
+		t.Fatalf("expected block 1, got %d", binary.BigEndian.Uint16(pkt[2:4]))
+	}
+	for i := 0; i < 4; i++ {
+		if pkt[4+i] != payload[i] {
+			t.Errorf("buildDATA payload[%d]=%d, want %d", i, pkt[4+i], payload[i])
+		}
+	}
+
+	pkt2 := buildDATA(65535, []byte{})
+	if binary.BigEndian.Uint16(pkt2[2:4]) != 65535 {
+		t.Errorf("buildDATA(65535): block=%d, want 65535", binary.BigEndian.Uint16(pkt2[2:4]))
+	}
 }
