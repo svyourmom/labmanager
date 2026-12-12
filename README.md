@@ -12,7 +12,10 @@
 > WoL-backed lab switching, the UEFI NVRAM + Windows dirty-bit
 > capture/deploy guardrails, offline image injection, 4 MiB
 > fixed-chunk delta sync, and the embedded TFTP server — nodes still cannot
-> PXE-boot end-to-end because US-012 Web UI is not yet complete). Track
+> PXE-boot end-to-end because the kernel/initrd HTTP serving
+> (`/boot/kernel/<arch>/vmlinuz`, `/boot/initrd/<arch>/worker.cpio.gz`) and
+> the production initramfs tool bundle are still deferred; US-012 Web UI is
+> the last story). Track
 > progress via the
 > [story issues](https://github.com/svyourmom/labmanager/issues?q=label%3Astory).
 
@@ -33,7 +36,7 @@ manual flash-drive provisioning.
 | Fail-closed dynamic iPXE endpoint (`GET /boot/ipxe`) | US-002 | ✅ ready |
 | One-shot lease verify & task-complete API | US-003 | ✅ ready |
 | Revision storage engine + manifest checksums | US-004 | ✅ ready |
-| Ephemeral BusyBox initramfs worker (capture/deploy) | US-005 | ✅ ready *(fixture-verified; real-tool bundling lands with US-011)* |
+| Ephemeral BusyBox initramfs worker (capture/deploy) | US-005 | ✅ ready *(fixture-verified; real-tool bundling deferred — see US-011 journal)* |
 | `labmanagerctl` CLI (register, capture, deploy, rollback, status) | US-006 | ✅ ready *(admin API + CLI; local-run, no delegation)* |
 | Wake-on-LAN lab group switching | US-007 | ✅ ready *(atomic switch + WoL broadcast)* |
 | UEFI NVRAM + Windows dirty-bit guardrails | US-008 | ✅ ready *(NTFS dirty-bit capture guard + efibootmgr NVRAM restore; fixture-verified)* |
@@ -69,11 +72,14 @@ make build               # bin/labmanagerd + bin/labmanagerctl
 make check               # per-story gates: vet + test + shellcheck
 ```
 
-Note: the server and CLI are functional. PXE boot requires the embedded
-TFTP server (`labmanagerd --tftp :69`) which serves iPXE bootloaders.
-A single `docker-compose.yml` (split-volume layout) is provided; Docker
-packaging was deferred due to the absence of a container runtime in this
-environment.
+Note: the server and CLI are functional. The embedded TFTP server
+(`labmanagerd --tftp :69`) serves the iPXE bootloaders — real ipxe.efi and
+undionly.kpxe binaries embedded at compile time. A single
+`docker-compose.yml` (split-volume layout) is provided; Docker packaging
+was deferred due to the absence of a container runtime in this environment.
+End-to-end PXE boot is still blocked by the deferred kernel/initrd HTTP
+serving (`/boot/kernel/<arch>/vmlinuz`, `/boot/initrd/<arch>/worker.cpio.gz`)
+and the production initramfs tool bundle — US-012 is the last story.
 
 ## Repository layout (planned)
 

@@ -1,8 +1,10 @@
 package tftp
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -88,17 +90,77 @@ func (c *testClient) readFromDeadline(deadline time.Time) ([]byte, *net.UDPAddr,
 // Integration tests
 // ---------------------------------------------------------------------------
 
-// TestRRQWithNegotiation exercises the full RRQ → OACK → ACK(0) → DATA flow.
-func TestRRQWithNegotiationFull(t *testing.T) {
-	serverConn, serverAddr, err := listenUDP()
+// startTestServer boots a TFTP server on an ephemeral port (never :69) and
+// returns its address. The server is shut down when the test finishes.
+func startTestServer(t *testing.T) *net.UDPAddr {
+	t.Helper()
+	conn, addr, err := listenUDP()
 	if err != nil {
 		t.Fatalf("listenUDP: %v", err)
 	}
-	defer serverConn.Close()
-
-	server := NewWithConn(serverConn)
+	server := NewWithConn(conn)
 	go func() { _ = server.Start() }()
-	defer server.Close()
+	t.Cleanup(func() { _ = server.Close() })
+	return addr
+}
+
+// parseOACKStrict parses an OACK (opcode 6) by walking its null-terminated
+// name\0value\0 pairs from byte 2. It fails the test if any name or value
+// lacks its null terminator or if a name is empty, so a malformed OACK can
+// never pass silently.
+func parseOACKStrict(t *testing.T, pkt []byte) map[string]string {
+	t.Helper()
+	opts := make(map[string]string)
+	i := 2
+	for i < len(pkt) {
+		j := bytes.IndexByte(pkt[i:], 0)
+		if j < 0 {
+			t.Fatalf("OACK option name lacks null terminator: %q", pkt[i:])
+		}
+		name := string(pkt[i : i+j])
+		i += j + 1
+		if name == "" {
+			t.Fatal("OACK contains an empty option name")
+		}
+		if i >= len(pkt) {
+			t.Fatalf("OACK option %q has no value and no null terminator", name)
+		}
+		j = bytes.IndexByte(pkt[i:], 0)
+		if j < 0 {
+			t.Fatalf("OACK option %q value lacks null terminator: %q", name, pkt[i:])
+		}
+		opts[name] = string(pkt[i : i+j])
+		i += j + 1
+	}
+	return opts
+}
+
+// fullTransfer performs one complete TFTP transfer and reassembles the
+// payload:
+//
+//   - it sends rrq from an ephemeral client socket;
+//   - if the first response is an OACK (opcode 6), it parses the OACK
+//     strictly, requires it to carry exactly the options in wantOACK, and
+//     replies ACK(0); if the first response is DATA (opcode 3), that is
+//     block 1 of a plain transfer and wantOACK must be nil — a plain RRQ
+//     must never see an OACK;
+//   - it then reads DATA packets, requires block numbers to increase by 1,
+//     appends every pkt[4:] to the reassembly buffer, and ACKs each block
+//     promptly;
+//   - it stops after a payload SHORTER than wantBlksize (the short or
+//     zero-length final block terminates the transfer per RFC 1350);
+//   - it compares the reassembled bytes against the embedded asset
+//     wantName byte-for-byte.
+//
+// It returns the reassembled payload and the length of the final DATA
+// payload, so callers can assert on the shape of the last block.
+func fullTransfer(t *testing.T, serverAddr *net.UDPAddr, rrq []byte, wantName string, wantBlksize int, wantOACK map[string]string) ([]byte, int) {
+	t.Helper()
+
+	want, ok := assetData(wantName)
+	if !ok {
+		t.Fatalf("assetData(%q) failed", wantName)
+	}
 
 	client, err := newTestClient()
 	if err != nil {
@@ -106,87 +168,174 @@ func TestRRQWithNegotiationFull(t *testing.T) {
 	}
 	defer client.close()
 
-	// Send RRQ with negotiation options.
-	var rrq []byte
-	rrq = append(rrq, 0, 1)
-	rrq = append(rrq, "ipxe.efi\000"...)
-	rrq = append(rrq, "octet\000"...)
-	rrq = append(rrq, "blksize\000512\000tsize\0000\000"...)
-
 	if err := client.writeAddr(serverAddr, rrq); err != nil {
 		t.Fatalf("write RRQ: %v", err)
 	}
 
-	// Wait for OACK.
-	var oackPkt []byte
-	var oackFrom *net.UDPAddr
-	oackFound := false
-	start := time.Now()
-	for time.Since(start) < 5*time.Second {
-		pkt, from, err := client.readFromDeadline(time.Now().Add(500 * time.Millisecond))
-		if err != nil {
-			continue
-		}
-		if binary.BigEndian.Uint16(pkt[0:2]) == 6 {
-			oackFrom = from
-			oackPkt = pkt
-			oackFound = true
-			break
-		}
-	}
-	if !oackFound {
-		t.Fatal("did not receive OACK within 5s")
-	}
+	// Per-read budget: the server retransmits every 5s (its default
+	// timeout), so 10s comfortably absorbs one retransmit on a loaded CI
+	// machine.
+	readTimeout := 10 * time.Second
 
-	// Verify OACK content.
-	oackStr := string(oackPkt[2:])
-	for _, want := range []string{"blksize\000512", "tsize"} {
-		if !strings.Contains(oackStr, want) {
-			t.Errorf("OACK missing %q", want)
-		}
+	// --- first response: OACK (negotiated) or DATA block 1 (plain) ---
+	pkt, from, err := client.readFromDeadline(time.Now().Add(readTimeout))
+	if err != nil {
+		t.Fatalf("first response: %v", err)
 	}
-
-	// Send ACK(0) back to the OACK source port.
-	ack0 := []byte{0, 4, 0, 0}
-	if err := client.writeAddr(oackFrom, ack0); err != nil {
-		t.Fatalf("write ACK(0): %v", err)
+	if len(pkt) < 2 {
+		t.Fatalf("first response too short: %d bytes", len(pkt))
 	}
-
-	// Wait for DATA block 1.
-	dataFound := false
-	start = time.Now()
-	for time.Since(start) < 5*time.Second {
-		pkt, from, err := client.readFromDeadline(time.Now().Add(500 * time.Millisecond))
-		if err != nil {
-			continue
+	switch op := binary.BigEndian.Uint16(pkt[0:2]); op {
+	case opOACK:
+		if wantOACK == nil {
+			t.Fatalf("plain RRQ unexpectedly received an OACK (%d bytes)", len(pkt))
 		}
-		opcode := binary.BigEndian.Uint16(pkt[0:2])
-		if opcode == 3 && len(pkt) >= 4 && binary.BigEndian.Uint16(pkt[2:4]) == 1 {
-			dataFound = true
-			t.Logf("received DATA block 1, %d bytes", len(pkt)-4)
-			// Send ACK(1).
-			ack1 := []byte{0, 4, 0, 1}
-			if err := client.writeAddr(from, ack1); err != nil {
-				t.Fatalf("write ACK(1): %v", err)
+		oack := parseOACKStrict(t, pkt)
+		if len(oack) != len(wantOACK) {
+			t.Fatalf("OACK carries %d option(s), want %d: %q", len(oack), len(wantOACK), oack)
+		}
+		for k, wantVal := range wantOACK {
+			if gotVal := oack[k]; gotVal != wantVal {
+				t.Fatalf("OACK %s = %q, want %q", k, gotVal, wantVal)
 			}
 		}
+		// Confirm the negotiated options with ACK(0).
+		if err := client.writeAddr(from, []byte{0, opACK, 0, 0}); err != nil {
+			t.Fatalf("write ACK(0): %v", err)
+		}
+		pkt, from, err = client.readFromDeadline(time.Now().Add(readTimeout))
+		if err != nil {
+			t.Fatalf("DATA after OACK: %v", err)
+		}
+	case opDATA:
+		if wantOACK != nil {
+			t.Fatalf("negotiated RRQ unexpectedly received DATA; wanted OACK with %q", wantOACK)
+		}
+	default:
+		t.Fatalf("first response: expected OACK (6) or DATA (3), got opcode %d", op)
 	}
-	if !dataFound {
-		t.Fatal("did not receive DATA block 1")
+
+	// --- reassemble DATA blocks until a short (or zero-length) final one ---
+	var got []byte
+	block := 0
+	lastLen := 0
+	for {
+		if len(pkt) < 4 {
+			t.Fatalf("DATA packet too short: %d bytes", len(pkt))
+		}
+		if op := binary.BigEndian.Uint16(pkt[0:2]); op != opDATA {
+			t.Fatalf("expected DATA (opcode 3), got opcode %d", op)
+		}
+		n := int(binary.BigEndian.Uint16(pkt[2:4]))
+		if n != block+1 {
+			t.Fatalf("block numbers out of order: got %d, want %d", n, block+1)
+		}
+		block = n
+		payload := pkt[4:]
+		got = append(got, payload...)
+		lastLen = len(payload)
+		// ACK this block promptly so the server never needs to retransmit.
+		ack := []byte{0, opACK, byte(block >> 8), byte(block)}
+		if err := client.writeAddr(from, ack); err != nil {
+			t.Fatalf("write ACK(%d): %v", block, err)
+		}
+		if lastLen < wantBlksize {
+			break // short (or zero-length) block: end of transfer (RFC 1350)
+		}
+		pkt, from, err = client.readFromDeadline(time.Now().Add(readTimeout))
+		if err != nil {
+			t.Fatalf("read DATA block %d: %v", block+1, err)
+		}
+	}
+
+	if !bytes.Equal(got, want) {
+		t.Fatalf("transfer mismatch for %s: got %d bytes, want %d", wantName, len(got), len(want))
+	}
+	return got, lastLen
+}
+
+// TestFullTransferPlainIPXE reassembles ipxe.efi over a plain RRQ with no
+// options: the first response must be DATA block 1 (never an OACK), the
+// reassembled bytes must equal the embedded asset, and the final DATA
+// payload length must equal len(asset) % 512 — computed, never hardcoded.
+// The asset size is an exact multiple of 512, so that expectation is a
+// zero-length final block.
+func TestFullTransferPlainIPXE(t *testing.T) {
+	serverAddr := startTestServer(t)
+
+	rrq := append([]byte{0, opRRQ}, "ipxe.efi\000"...)
+	rrq = append(rrq, "octet\000"...)
+
+	got, lastLen := fullTransfer(t, serverAddr, rrq, "ipxe.efi", 512, nil)
+
+	want, ok := assetData("ipxe.efi")
+	if !ok {
+		t.Fatalf("assetData(%q) failed", "ipxe.efi")
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("transfer mismatch for ipxe.efi: got %d bytes, want %d", len(got), len(want))
+	}
+	if wantLast := len(want) % 512; lastLen != wantLast {
+		t.Fatalf("final DATA payload = %d bytes, want %d (len(asset) %% 512)", lastLen, wantLast)
 	}
 }
 
-// TestRRQWithoutNegotiation exercises RRQ → DATA (no option negotiation).
-func TestRRQWithoutNegotiation(t *testing.T) {
-	serverConn, serverAddr, err := listenUDP()
-	if err != nil {
-		t.Fatalf("listenUDP: %v", err)
-	}
-	defer serverConn.Close()
+// TestFullTransferPlainUndionly reassembles undionly.kpxe over a plain RRQ
+// with no options: the first response must be DATA block 1, the reassembled
+// bytes must equal the embedded asset, and the final DATA payload must be a
+// short block whose length equals len(asset) % 512 (computed, not
+// hardcoded).
+func TestFullTransferPlainUndionly(t *testing.T) {
+	serverAddr := startTestServer(t)
 
-	server := NewWithConn(serverConn)
-	go func() { _ = server.Start() }()
-	defer server.Close()
+	rrq := append([]byte{0, opRRQ}, "undionly.kpxe\000"...)
+	rrq = append(rrq, "octet\000"...)
+
+	got, lastLen := fullTransfer(t, serverAddr, rrq, "undionly.kpxe", 512, nil)
+
+	want, ok := assetData("undionly.kpxe")
+	if !ok {
+		t.Fatalf("assetData(%q) failed", "undionly.kpxe")
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("transfer mismatch for undionly.kpxe: got %d bytes, want %d", len(got), len(want))
+	}
+	if wantLast := len(want) % 512; lastLen != wantLast {
+		t.Fatalf("final DATA payload = %d bytes, want %d (len(asset) %% 512)", lastLen, wantLast)
+	}
+}
+
+// TestFullTransferNegotiatedIPXE performs a negotiated RRQ for ipxe.efi
+// with blksize=1024 and tsize=0: the OACK must carry exactly
+// blksize=1024 and tsize=len(asset) (verified by strict pair walking), and
+// the full reassembly at blksize 1024 must be byte-identical to the asset.
+func TestFullTransferNegotiatedIPXE(t *testing.T) {
+	serverAddr := startTestServer(t)
+
+	want, ok := assetData("ipxe.efi")
+	if !ok {
+		t.Fatalf("assetData(%q) failed", "ipxe.efi")
+	}
+
+	rrq := append([]byte{0, opRRQ}, "ipxe.efi\000"...)
+	rrq = append(rrq, "octet\000"...)
+	rrq = append(rrq, "blksize\0001024\000tsize\0000\000"...)
+
+	wantOACK := map[string]string{
+		"blksize": "1024",
+		"tsize":   strconv.Itoa(len(want)),
+	}
+	got, _ := fullTransfer(t, serverAddr, rrq, "ipxe.efi", 1024, wantOACK)
+
+	if !bytes.Equal(got, want) {
+		t.Fatalf("transfer mismatch for ipxe.efi: got %d bytes, want %d", len(got), len(want))
+	}
+}
+
+// TestRRQNetasciiRejected verifies the server rejects a netascii RRQ with
+// an ERROR packet (opcode 5, errcode 0) instead of a transfer.
+func TestRRQNetasciiRejected(t *testing.T) {
+	serverAddr := startTestServer(t)
 
 	client, err := newTestClient()
 	if err != nil {
@@ -194,36 +343,53 @@ func TestRRQWithoutNegotiation(t *testing.T) {
 	}
 	defer client.close()
 
-	// Send RRQ without options.
-	var rrq []byte
-	rrq = append(rrq, 0, 1)
-	rrq = append(rrq, "undionly.kpxe\000"...)
-	rrq = append(rrq, "octet\000"...)
-
+	rrq := append([]byte{0, opRRQ}, "ipxe.efi\000"...)
+	rrq = append(rrq, "netascii\000"...)
 	if err := client.writeAddr(serverAddr, rrq); err != nil {
 		t.Fatalf("write RRQ: %v", err)
 	}
 
-	// Wait for DATA block 1.
-	dataFound := false
-	start := time.Now()
-	for time.Since(start) < 5*time.Second {
-		pkt, from, err := client.readFromDeadline(time.Now().Add(500 * time.Millisecond))
-		if err != nil {
-			continue
-		}
-		opcode := binary.BigEndian.Uint16(pkt[0:2])
-		if opcode == 3 && len(pkt) >= 4 && binary.BigEndian.Uint16(pkt[2:4]) == 1 {
-			dataFound = true
-			t.Logf("received DATA block 1, %d bytes", len(pkt)-4)
-			// Send ACK(1) and we're done.
-			ack1 := []byte{0, 4, 0, 1}
-			_ = client.writeAddr(from, ack1)
-			break
-		}
+	pkt, _, err := client.readFromDeadline(time.Now().Add(2 * time.Second))
+	if err != nil {
+		t.Fatalf("did not receive ERROR for netascii RRQ: %v", err)
 	}
-	if !dataFound {
-		t.Fatal("did not receive DATA block 1")
+	if len(pkt) < 4 {
+		t.Fatalf("ERROR packet too short: %d bytes", len(pkt))
+	}
+	if op := binary.BigEndian.Uint16(pkt[0:2]); op != opERROR {
+		t.Fatalf("expected ERROR (opcode 5), got opcode %d", op)
+	}
+	if code := binary.BigEndian.Uint16(pkt[2:4]); code != 0 {
+		t.Fatalf("ERROR errcode = %d, want 0", code)
+	}
+}
+
+// TestRRQSubdirectoryRejected verifies the server rejects an RRQ whose
+// filename contains a path separator with an ERROR packet (opcode 5).
+func TestRRQSubdirectoryRejected(t *testing.T) {
+	serverAddr := startTestServer(t)
+
+	client, err := newTestClient()
+	if err != nil {
+		t.Fatalf("newTestClient: %v", err)
+	}
+	defer client.close()
+
+	rrq := append([]byte{0, opRRQ}, "sub/ipxe.efi\000"...)
+	rrq = append(rrq, "octet\000"...)
+	if err := client.writeAddr(serverAddr, rrq); err != nil {
+		t.Fatalf("write RRQ: %v", err)
+	}
+
+	pkt, _, err := client.readFromDeadline(time.Now().Add(2 * time.Second))
+	if err != nil {
+		t.Fatalf("did not receive ERROR for sub/ipxe.efi RRQ: %v", err)
+	}
+	if len(pkt) < 4 {
+		t.Fatalf("ERROR packet too short: %d bytes", len(pkt))
+	}
+	if op := binary.BigEndian.Uint16(pkt[0:2]); op != opERROR {
+		t.Fatalf("expected ERROR (opcode 5), got opcode %d", op)
 	}
 }
 

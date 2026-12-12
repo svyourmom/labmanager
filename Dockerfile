@@ -23,7 +23,12 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build \
     -trimpath \
     -ldflags='-s -w' \
     -o /out/labmanagerd \
-    ./cmd/labmanagerd
+    ./cmd/labmanagerd && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build \
+    -trimpath \
+    -ldflags='-s -w' \
+    -o /out/labmanagerctl \
+    ./cmd/labmanagerctl
 
 # --- runtime stage ---
 FROM alpine:3.21 AS runtime
@@ -37,21 +42,21 @@ RUN apk add --no-cache \
       parted \
       zstd
 
-# The embedded TFTP server needs no external binaries — iPXE bootloaders
-# are baked into the binary via go:embed.
+# zstd is a hard runtime dependency: internal/delta shells out to the zstd
+# CLI for image decompression (fail-closed LookPath). The embedded TFTP
+# server needs no external binaries — iPXE bootloaders are baked into the
+# binary via go:embed.
 
-ENV LABMANAGER_TFTP=:69
-
-RUN addgroup -g 1000 labmanager && \
-    adduser -G labmanager -S -h /var/lib/labmanager labmanager
+# Runs as root deliberately: the container bind-mounts privileged host
+# storage (SQLite WAL + the NFS/SMB images export) and listens on UDP/69,
+# a privileged port that requires root (or CAP_NET_BIND_SERVICE) under
+# host networking.
 
 COPY --from=builder /out/labmanagerd /usr/local/bin/labmanagerd
+COPY --from=builder /out/labmanagerctl /usr/local/bin/labmanagerctl
 
-# Create volume directories.
-RUN mkdir -p /var/lib/labmanager/{db,images} && \
-    chown -R labmanager:labmanager /var/lib/labmanager
-
-USER labmanager
+# Create volume mount points.
+RUN mkdir -p /var/lib/labmanager/{db,images}
 
 ENTRYPOINT ["/usr/local/bin/labmanagerd"]
 CMD ["--addr", ":8080", "--tftp", ":69"]

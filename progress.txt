@@ -1,28 +1,4 @@
 labmanager — execution journal (append-only)
-=================================================
-
-## 2026-12-11 — US-011: Embedded TFTP Server (merged, local run)
-- Embedded TFTP server in `internal/tftp/`: RFC 1350/2347 implementation with
-  OACK negotiation (timeout=8, blksize=512, tsize), DATA/ACK/ERROR over
-  UDP/69, fail-closed unknown-filename rejection. iPXE bootloaders
-  (ipxe.efi, undionly.kpxe) embedded via `go:embed` at compile time.
-- Daemon wiring (`cmd/labmanagerd/main.go`): `--tftp` flag (default `:69`),
-  `:none` and `""` disable the server; TFTP starts in its own goroutine;
-  `Close()` on graceful shutdown.
-- TFTP test harness covers: disabled server, nil conn, RRQ with/without
-  negotiation, unknown file rejection, short/wrong-opcode ignored,
-  both assets, OACK option parsing, error packet handling, parseUint32.
-- Gates: `go vet`, `go test -race ./...` (all 10 packages), `make check`
-  (race detector), `gofmt -l .` clean, `jq empty PRD.json` OK,
-  `make -C worker check-rootfs` OK.
-- Deviation (US-011): No Docker daemon available in this environment.
-  Multi-stage Dockerfile and `docker-compose.yml` could not be built or
-  tested. The Dockerfile and compose file are created with the correct
-  split-volume layout (local `/var/lib/labmanager/db`, NFS/SMB
-  `/var/lib/labmanager/images`, `network_mode: host`), but `docker build`
-  is gated on a host with a container runtime. All Go-side gates pass.
-- PRD.json US-011 `passes: true` (Docker gate deferred per AC4).
-
 =============================================
 
 Format: one block per iteration. Record commit SHA, key design decisions,
@@ -600,3 +576,39 @@ verification output, and any environment deviations.
   yields a delta-eligible revision (chunks are recomputed from raw). Delta
   staging tokens are delta-<16hex>; the generate handler purges staging
   after streaming, failures purge on every error path.
+
+## 2026-12-11 — US-011: Embedded TFTP Server & Single-Container Packaging (delegated to V100; orchestrator review round)
+- First story implemented via delegation: chunked rounds on the V100 node
+  (qwen3.6-35b-a3b), orchestrator review + integration. Worker commits
+  f29985e (initial story) and 9dba593 (compose/Dockerfile/README
+  finalization); orchestrator review rounds then rewrote the transfer
+  tests, docs, and packaging under verbatim specs; this commit integrates
+  the series.
+- internal/tftp: RFC 1350/2347 server — per-transfer TID sockets,
+  goroutine per transfer, OACK only for honored options (null-terminated
+  values), correct per-block slicing, guaranteed short/zero-length final
+  block, ACK source validation, deadlines + retransmits, shutdown-safe
+  Close(). Real iPXE binaries embedded via go:embed: ipxe.efi (1,170,432 B,
+  x86_64-efi) + undionly.kpxe (80,939 B), boot.ipxe.org 2.0.0+ (g53685);
+  sha256 recorded in scripts/fetch-bootloaders.sh, which was run
+  end-to-end and re-verified the committed assets byte-identically.
+- Tests: full-reassembly byte-compare transfers for both assets (plain RRQ
+  must not get an OACK; negotiated blksize=1024+tsize; zero-length EOF for
+  ipxe.efi; short final block for undionly.kpxe — expectations computed
+  from asset sizes, never hardcoded), strict OACK pair-walk, netascii +
+  path-traversal ERROR cases; go test -race green.
+- Packaging: docker-compose.yml — host networking, db named volume, images
+  host bind mount (${LABMANAGER_IMAGES_DIR:-/srv/labmanager/images}),
+  --server-url and LABMANAGER_ADMIN_TOKEN passed through from the host
+  environment (the daemon reads only LABMANAGER_ADMIN_TOKEN plus flags;
+  no invented env vars). Dockerfile — multi-stage, builds labmanagerd +
+  labmanagerctl, keeps zstd (hard runtime dep of internal/delta), runs as
+  root (privileged bind mounts + UDP/69 under host networking).
+- Gates: make check (fmt+vet+test-race+shellcheck) green; gofmt -l clean;
+  jq empty PRD.json OK; PRD.json US-011 passes: true, PRD 11/12.
+  make docker recorded as a DEVIATION, not faked: no container runtime in
+  this environment ("make: docker: No such file or directory" / Error 127).
+- Out of AC scope — recorded, not built; these plus US-012 are what still
+  block end-to-end PXE: real-tool bundling into worker.cpio.gz (zstd +
+  curl + pipefail-capable ash) and HTTP serving of
+  /boot/kernel/<arch>/vmlinuz + /boot/initrd/<arch>/worker.cpio.gz.

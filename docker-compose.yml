@@ -1,12 +1,16 @@
 # docker-compose.yml — labmanagerd with split-volume layout
 #
 # Volumes:
-#   - db      → /var/lib/labmanager/db   (local SQLite WAL)
-#   - images  → /var/lib/labmanager/images (NFS / SMB mount)
+#   - db      → /var/lib/labmanager/db     (local SQLite WAL)
+#   - images  → /var/lib/labmanager/images (host bind mount — point at your
+#            NFS/SMB export via LABMANAGER_IMAGES_DIR)
 # Network:
 #   - host mode so PXE clients can reach UDP/69 (TFTP)
 #
 # Usage:
+#   LABMANAGER_ADMIN_TOKEN=$(openssl rand -hex 32) \
+#   LABMANAGER_SERVER_URL=https://labmanager.example.com \
+#   LABMANAGER_IMAGES_DIR=/mnt/nfs/labmanager-images \
 #   docker compose up -d
 
 services:
@@ -15,14 +19,16 @@ services:
       context: .
       dockerfile: Dockerfile
     network_mode: host
+    command:
+      - --addr=:8080
+      - --tftp=:69
+      - --server-url=${LABMANAGER_SERVER_URL:-}
+    environment:
+      - LABMANAGER_ADMIN_TOKEN=${LABMANAGER_ADMIN_TOKEN:-}
     volumes:
       - db:/var/lib/labmanager/db
-      - images:/var/lib/labmanager/images
-    environment:
-      - LABMANAGER_ADMIN_TOKEN=
-      - LABMANAGER_SERVER_URL=
+      - ${LABMANAGER_IMAGES_DIR:-/srv/labmanager/images}:/var/lib/labmanager/images
     restart: unless-stopped
 
 volumes:
   db:
-  images:
